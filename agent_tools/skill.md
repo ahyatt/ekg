@@ -312,15 +312,17 @@ Key properties for org tasks:
 # Import a complete Org plan
 
 Use `ekg-org-import-plan plan.json --tag PROJECT` (or `-` for stdin).
-Optional `--daemon NAME` selects an Emacs server. The result is a JSON map
-from document-local task IDs to created EKG note IDs.
+Optional `--parent ID` adds the plan under the existing task with that ID,
+after any children it already has. Optional `--daemon NAME` selects an
+Emacs server. The result is a JSON map from document-local task IDs to
+created EKG note IDs.
 
 The canonical contract is `ekg-org-plan-schema` in `ekg-agent.el`.
 JSON is `{"version":1,"tasks":[...]}`. Each task has `id` (used directly as the
 created EKG note ID; prefix with the parent note ID or a generated ID so it is
-globally unique), `parent` (another task ID, the existing parent note ID when
-planning under an existing note, or null for the single root when there is no
-existing parent note), `title`, `content` (Org text),
+globally unique), `parent` (another task ID, the `--parent` note ID as a string when
+adding the plan under an existing task, or null for the single root when
+there is no existing parent task), `title`, `content` (Org text),
 `execution` (`sequential` or `parallel`, governing its children), `depends_on`
 (array of prerequisite local IDs), and `tags` (task-specific tags; use `[]`
 when none). Older version 1 plans without `tags` remain importable. The only
