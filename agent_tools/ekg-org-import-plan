@@ -20,6 +20,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", help="Plan JSON file, or - for stdin")
     parser.add_argument("--tag", action="append", default=[])
+    parser.add_argument("--parent", help="ID of the existing task to add the plan under")
     parser.add_argument("--daemon")
     args = parser.parse_args()
     if args.file == "-":
@@ -29,9 +30,10 @@ def main():
             plan = json.load(stream)
     encoded = lisp_string(json.dumps(plan, ensure_ascii=False))
     tags = "(list " + " ".join(map(lisp_string, args.tag)) + ")"
+    parent = f" {lisp_string(args.parent)}" if args.parent else ""
     expression = (
         "(progn (require 'ekg-agent) "
-        f"(json-encode (ekg-org-plan-import {encoded} {tags})))"
+        f"(json-encode (ekg-org-plan-import {encoded} {tags}{parent})))"
     )
     command = [os.environ.get("EMACSCLIENT", "emacsclient")]
     if args.daemon:

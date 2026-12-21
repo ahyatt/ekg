@@ -1759,10 +1759,11 @@ create subtasks, and update task status.
 Use =M-x ekg-agent-org-plan-task= on a task to create a plan beneath it.
 The agent researches the task and adds TODO subtasks with descriptions and
 dependencies.  Review and edit the plan before running its tasks.  Planning
-does not execute the work, and tasks with existing active children cannot be
-planned again.
+does not execute the work.  A task that already has children can be planned
+as well: the new tasks are added after the existing children, which the
+agent takes into account.
 
-Planning keeps a =Plan:= checkpoint as the first child task.  The
+Planning keeps a =Plan:= checkpoint child task ahead of the planned tasks.  The
 checkpoint saves new research findings as they arrive and is marked
 DONE when the plan is saved.  Elapsed time is shown in the log without
 rewriting the checkpoint.  If research exceeds
