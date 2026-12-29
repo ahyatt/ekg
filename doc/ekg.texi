@@ -2413,10 +2413,11 @@ create subtasks@comma{} and update task status.
 Use @samp{M-x ekg-agent-org-plan-task} on a task to create a plan beneath it.
 The agent researches the task and adds TODO subtasks with descriptions and
 dependencies.  Review and edit the plan before running its tasks.  Planning
-does not execute the work@comma{} and tasks with existing active children cannot be
-planned again.
+does not execute the work@comma{}.  A task that already has children can be planned
+as well@comma{} and the new tasks are added after the existing children@comma{} which
+the agent takes into account.
 
-Planning keeps a @samp{Plan:} checkpoint as the first child task.  The
+Planning keeps a @samp{Plan:} checkpoint child task ahead of the planned tasks.  The
 checkpoint saves new research findings as they arrive and is marked
 DONE when the plan is saved.  Elapsed time is shown in the log without
 rewriting the checkpoint.  If research exceeds

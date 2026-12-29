@@ -1756,22 +1756,19 @@ result when the agent finishes."
                                     :hierarchy/parent (ekg-note-id parent)
                                     :org/sort-order 5))))
     (ekg-save-note child1)
-    ;; Planning is disallowed when the task already has active children.
-    (should-error
-     (ekg-org-plan-import subplan-json nil (ekg-note-id parent)))
-    (with-temp-buffer
-      (setq major-mode 'ekg-note-mode)
-      (setq-local ekg-note parent)
-      (should-error (ekg-agent-org-plan-task) :type 'user-error))
-    ;; Once the existing child is trashed, planning under the task succeeds.
-    (ekg-note-trash child1)
-    (let* ((ids (ekg-org-plan-import subplan-json nil
-                                     (ekg-note-id parent)))
-           (a (ekg-get-note-with-id (cdr (assoc (concat parent-id-str "-a") ids))))
-           (b (ekg-get-note-with-id (cdr (assoc (concat parent-id-str "-b") ids)))))
+    ;; The plan is added after the existing children, also when given
+    ;; the parent ID as a string.
+    (let* ((ids (ekg-org-plan-import subplan-json nil parent-id-str))
+           (a (ekg-get-note-with-id
+               (cdr (assoc (concat parent-id-str "-a") ids))))
+           (b (ekg-get-note-with-id
+               (cdr (assoc (concat parent-id-str "-b") ids)))))
       (should (equal (ekg-note-parent-id a) (ekg-note-id parent)))
-      (should (= (plist-get (ekg-note-properties a) :org/sort-order) 0))
-      (should (= (plist-get (ekg-note-properties b) :org/sort-order) 1)))))
+      (should (equal (ekg-note-parent-id b) (ekg-note-id parent)))
+      (should (= (plist-get (ekg-note-properties a) :org/sort-order) 6))
+      (should (= (plist-get (ekg-note-properties b) :org/sort-order) 7))
+      (should (equal (ekg-org-view--sorted-children (ekg-note-id parent))
+                     (list child1 a b))))))
 
 (ekg-deftest-with-db ekg-agent-test-plan-question-tag ()
   (let* ((ids (ekg-org-plan-import ekg-agent-test-plan-with-question--json
@@ -2094,7 +2091,7 @@ result when the agent finishes."
             ((attempt ()
                (ekg-agent-org--attempt-plan-graph
                 'provider "Task" "Research" nil nil "Context" nil nil
-                0 3 1 nil
+                3 1 nil
                 (lambda (_) (ert-fail "Cancelled plan was imported"))
                 (lambda (reason) (setq result reason)) nil
                 (lambda () cancelled))))

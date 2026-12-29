@@ -4296,9 +4296,6 @@ SCHEDULED is the scheduled timestamp string (ignored if empty)."
 
 ;; Shared plan contract and transactional importer for the agent and CLI.
 
-(defvar ekg-org-plan--sort-order-offset 0
-  "Offset added to plan task sort orders during import.")
-
 (defconst ekg-org-plan-schema
   '(:type "object" :additionalProperties :json-false
           :required ["version" "tasks"]
@@ -4409,7 +4406,9 @@ Dependencies name tasks that must finish before this task starts.")
 (defun ekg-org-plan-import (json tags &optional parent-id)
   "Import version 1 plan JSON with TAGS under optional PARENT-ID.
 Return an alist mapping document task IDs to created note IDs.  All
-notes start as TODO.  Validate the whole graph before creating notes."
+notes start as TODO, ordered after the existing children of PARENT-ID,
+or after existing top-level tasks.  Validate the whole graph before
+creating notes."
   (unless (and (listp tags) (seq-every-p #'stringp tags))
     (error "Tags must be a list of strings"))
   (setq tags (delete "org/task" (mapcar #'ekg--normalize-tag tags)))
@@ -4418,18 +4417,14 @@ notes start as TODO.  Validate the whole graph before creating notes."
   (ekg-connect)
   (ekg-org-add-schema)
   (when parent-id
-    (let ((parent (ekg-get-note-with-id parent-id)))
+    (let ((parent (ekg-agent--get-note-with-id parent-id)))
       (unless (and parent (ekg-org--org-note-p parent))
         (error "Parent %s is not an Org task" parent-id))
-      (when (seq-find
-             (lambda (child)
-               (not (member ekg-agent-planning-tag (ekg-note-tags child))))
-             (ekg-org-get-child-notes-of-id parent-id))
-        (error "Cannot plan task %s because it already has active children"
-               parent-id))))
+      (setq parent-id (ekg-note-id parent))))
   (let* ((plan (json-parse-string json :null-object nil :false-object :json-false))
          (tasks (ekg-org-plan--validate plan parent-id))
          (parent-key (when parent-id (format "%s" parent-id)))
+         (sort-order-offset (ekg-org--next-sort-order parent-id))
          (notes (make-hash-table :test #'equal))
          result)
     (dolist (task tasks)
@@ -4461,7 +4456,7 @@ notes start as TODO.  Validate the whole graph before creating notes."
              do
              (setf (ekg-note-properties note)
                    (append (ekg-note-properties note)
-                           (list :org/sort-order (+ order ekg-org-plan--sort-order-offset)
+                           (list :org/sort-order (+ order sort-order-offset)
                                  :org/depends-on
                                  (append (gethash "depends_on" task) nil))
                            (when task-parent
@@ -4612,7 +4607,8 @@ prompt whose available findings are saved.  DETAIL optionally adds notes."
                                (mapcar #'ekg--normalize-tag tags)))
                 :properties (list :titled/title (list title)
                                   :hierarchy/parent parent-id
-                                  :org/sort-order 0))))
+                                  :org/sort-order
+                                  (ekg-org--next-sort-order parent-id)))))
     (ekg-save-note note)
     note))
 
@@ -4737,12 +4733,12 @@ cancellation."
 
 (defun ekg-agent-org--attempt-plan-graph (provider description research-summary
                                                    parent-id tags context reasoning
-                                                   parameters sort-offset max-attempts
+                                                   parameters max-attempts
                                                    attempt parse-error on-success
                                                    on-failure state-buf cancelled-p)
   "Generate a graph with PROVIDER for DESCRIPTION and RESEARCH-SUMMARY.
-PARENT-ID and TAGS configure import, with SORT-OFFSET added to task order.
-CONTEXT, REASONING and PARAMETERS configure the prompt.  Retry up to
+PARENT-ID and TAGS configure import.  CONTEXT, REASONING and PARAMETERS
+configure the prompt.  Retry up to
 MAX-ATTEMPTS, starting at ATTEMPT, reporting PARSE-ERROR to the model.
 ON-SUCCESS receives the imported ID mapping; ON-FAILURE receives a reason.
 STATE-BUF tracks requests.  CANCELLED-P prevents requests and imports
@@ -4760,15 +4756,14 @@ when the session has stopped.  Reuse research on every attempt."
            (let ((ids nil)
                  (import-error nil))
              (condition-case err
-                 (let ((ekg-org-plan--sort-order-offset sort-offset))
-                   (setq ids (ekg-org-plan-import json (append tags nil)
-                                                  parent-id)))
+                 (setq ids (ekg-org-plan-import json (append tags nil)
+                                                parent-id))
                (error (setq import-error err)))
              (if import-error
                  (if (< attempt max-attempts)
                      (ekg-agent-org--attempt-plan-graph
                       provider description research-summary parent-id tags
-                      context reasoning parameters sort-offset max-attempts
+                      context reasoning parameters max-attempts
                       (1+ attempt) (error-message-string import-error)
                       on-success on-failure state-buf cancelled-p)
                    (funcall on-failure
@@ -4783,7 +4778,7 @@ when the session has stopped.  Reuse research on every attempt."
                         (ekg-agent--transient-error-p message)))
                (ekg-agent-org--attempt-plan-graph
                 provider description research-summary parent-id tags context
-                reasoning parameters sort-offset max-attempts (1+ attempt)
+                reasoning parameters max-attempts (1+ attempt)
                 message on-success on-failure state-buf cancelled-p)
              (funcall on-failure
                       (format "Task-graph request failed after %d attempt(s): %s"
@@ -4796,20 +4791,16 @@ When PARENT-ID is non-nil, attach the plan root to that Org task and
 keep a planning checkpoint child.  Call CALLBACK once with the created
 ID mapping or an error/deferred message."
   (let* ((parent (and parent-id (ekg-get-note-with-id parent-id)))
-         (children (and parent-id (ekg-org-get-child-notes-of-id parent-id)))
          (planning (and parent-id (ekg-agent-org--planning-note parent-id)))
-         (other-children (seq-remove
-                          (lambda (note)
-                            (member ekg-agent-planning-tag
-                                    (ekg-note-tags note)))
-                          children)))
+         (existing-children
+          (and parent-id
+               (seq-remove (lambda (note)
+                             (member ekg-agent-planning-tag
+                                     (ekg-note-tags note)))
+                           (ekg-org-get-child-notes-of-id parent-id)))))
     (cond
      ((and parent-id (not parent))
       (funcall callback (format "Error: No task found with ID %s" parent-id)))
-     ((and parent-id other-children)
-      (funcall callback
-               (format "Error: Cannot plan task %s because it already has active children"
-                       parent-id)))
      ((and planning (not (ekg-org-task-done-p planning)))
       (funcall callback
                (format "Planning is already a separate task: %s (%s).  It was left for a focused planning pass; no new planning was started."
@@ -4950,6 +4941,23 @@ The research above is the starting point; do not repeat it.")))
                        "files/functions/patterns to follow, verification commands, "
                        "and unresolved questions."
                        (format "\nWorking directory: %s" default-directory)
+                       (when existing-children
+                         (concat
+                          "\nThe task already has these child notes:\n"
+                          (string-join
+                           (mapcar
+                            (lambda (note)
+                              (format "- %s (%s)"
+                                      (or (ekg-org--note-title note)
+                                          (truncate-string-to-width
+                                           (string-trim (ekg-note-text note))
+                                           100))
+                                      (if (ekg-org--org-note-p note)
+                                          (ekg-org-task-state note)
+                                        "note")))
+                            existing-children)
+                           "\n")
+                          "\nBuild on them rather than planning them again."))
                        (ekg-agent--agents-md-context))
                :tools (append ekg-agent-read-only-tools
                               (list ekg-agent-org-tool-list-items end-tool)))))
@@ -5037,7 +5045,7 @@ The research above is the starting point; do not repeat it.")))
                          (max 1 (1+ ekg-agent-plan-graph-retries))))
                    (ekg-agent-org--attempt-plan-graph
                     provider description status parent-id tags context
-                    reasoning parameters (if checkpoint 1 0) max-attempts 1
+                    reasoning parameters max-attempts 1
                     nil
                     (lambda (ids)
                       (setq checkpoint-done t
@@ -5141,12 +5149,6 @@ Returns text in Org format, as if they were in an Org file."
   (let* ((ekg-note (ekg-current-note-or-error-expanded))
          (parent-id (ekg-note-id ekg-note))
          (parent-note (ekg-get-note-with-id parent-id))
-         (_ (when (seq-find
-                   (lambda (child)
-                     (not (member ekg-agent-planning-tag
-                                  (ekg-note-tags child))))
-                   (ekg-org-get-child-notes-of-id parent-id))
-              (user-error "Cannot plan a task that already has active children")))
          (ekg-agent--task-directory (ekg-org-working-directory parent-note))
          (default-directory (or ekg-agent--task-directory default-directory))
          (plan-tool (copy-llm-tool ekg-agent-org-tool-create-plan))
