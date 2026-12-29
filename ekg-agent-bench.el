@@ -412,13 +412,13 @@ Returns a futur that resolves to the output string."
       (call-process "emacsclient" nil nil nil
                     "--socket-name" socket-file
                     "--eval" "(kill-emacs)"))
-    ;; Give it a moment to exit.
-    (let ((deadline (+ (float-time) 5)))
-      (while (and (process-live-p process)
-                  (< (float-time) deadline))
-        (sit-for 0.1)))
+    ;; Do NOT call `sit-for' here: `stop-emacs' runs inside async futur
+    ;; callbacks, and `sit-for' re-enters pending timers/sentinels on the
+    ;; same Lisp stack, causing `max-lisp-eval-depth' overflows under
+    ;; parallel runs.
     (when (process-live-p process)
-      (kill-process process))
+      (ignore-errors (kill-process process))
+      (ignore-errors (delete-process process)))
     (ignore-errors (delete-directory socket-dir t))
     (ignore-errors (delete-file init-file))))
 
@@ -518,20 +518,27 @@ the daemon fails to start.  Blocks until the daemon is ready.  Use
   "Poll for SOCKET-FILE to appear, returning a futur.
 PROCESS is the daemon process.  DEADLINE is `float-time' cutoff.
 CLEANUP-FN is called with no args on failure to clean up temp files.
-Resolves to t on success; signals error on timeout/failure."
-  (cond
-   ((file-exists-p socket-file) (ekg-agent-bench--resolved t))
-   ((>= (float-time) deadline)
-    (when (process-live-p process) (kill-process process))
-    (funcall cleanup-fn)
-    (futur-failed '(error "Daemon timed out waiting for socket")))
-   ((not (process-live-p process))
-    (funcall cleanup-fn)
-    (futur-failed '(error "Daemon process exited before socket appeared")))
-   (t
-    (futur-let* ((_ <- (futur-timeout 0.2)))
-      (ekg-agent-bench--wait-for-socket-async
-       socket-file process deadline cleanup-fn)))))
+Resolves to t on success; signals error on timeout/failure.
+Uses a flat timer loop so long waits never deepen the Lisp call stack."
+  (let ((fut (futur-new #'ignore)))
+    (cl-labels
+        ((check ()
+           (cond
+            ((file-exists-p socket-file)
+             (futur-deliver-value fut t))
+            ((>= (float-time) deadline)
+             (when (process-live-p process) (kill-process process))
+             (funcall cleanup-fn)
+             (futur-deliver-failure
+              fut '(error "Daemon timed out waiting for socket")))
+            ((not (process-live-p process))
+             (funcall cleanup-fn)
+             (futur-deliver-failure
+              fut '(error "Daemon process exited before socket appeared")))
+            (t
+             (run-at-time 0.2 nil #'check)))))
+      (run-at-time 0 nil #'check))
+    fut))
 
 (defun ekg-agent-bench--start-emacs-async ()
   "Start a fresh Emacs subprocess for benchmarking (async).
@@ -1516,51 +1523,59 @@ via `run-at-time'.  Use for callbacks that do UI work (e.g.
 Return a futur that resolves to the result string."
   (ekg-agent-bench--eval-in-emacs-async emacs-info expr))
 
-(defun ekg-agent-bench--poll-step-async (emacs-info remaining-polls log-buf)
-  "One async poll step in EMACS-INFO while REMAINING-POLLS is positive.
-LOG-BUF is the agent log buffer name, or nil before it appears.
-Return a futur resolving to `done' or `timeout'."
-  (if (<= remaining-polls 0)
-      (ekg-agent-bench--resolved 'timeout)
-    (if (not log-buf)
-        ;; Still waiting for log buffer to appear.
-        (futur-let*
-            ((_ <- (futur-timeout ekg-agent-bench-poll-interval))
-             (found <- (ekg-agent-bench--eval-async
-                        emacs-info
-                        "(let ((buf (car (seq-filter
-                                          (lambda (b) (string-match-p \"\\\\\\\\*ekg agent log:\" (buffer-name b)))
-                                          (buffer-list)))))
-                           (if buf (buffer-name buf) \"nil\"))")))
-          ;; found is e.g. "\"*ekg agent log: foo*\"" or "nil".
-          (let ((buf-name (when (and found
-                                     (not (equal found "nil"))
-                                     (> (length found) 2)
-                                     (eq (aref found 0) ?\"))
-                            (read found))))
-            (ekg-agent-bench--poll-step-async
-             emacs-info (1- remaining-polls) buf-name)))
-      ;; Log buffer exists, check if agent is still running.
-      (futur-let*
-          ((_ <- (futur-timeout ekg-agent-bench-poll-interval))
-           (result <- (ekg-agent-bench--eval-async
-                       emacs-info
-                       (format "(with-current-buffer %S
-                                  (if (and (boundp 'ekg-agent--running-p)
-                                           ekg-agent--running-p)
-                                      \"running\" \"stopped\"))"
-                               log-buf))))
-        (if (equal result "\"running\"")
-            (ekg-agent-bench--poll-step-async
-             emacs-info (1- remaining-polls) log-buf)
-          (ekg-agent-bench--resolved 'done))))))
-
 (defun ekg-agent-bench--poll-until-done-async (emacs-info timeout)
   "Poll EMACS-INFO asynchronously until the agent finishes or TIMEOUT is reached.
-Return a futur resolving to `done' or `timeout'."
-  (let ((remaining-polls
-         (ceiling (/ (float timeout) ekg-agent-bench-poll-interval))))
-    (ekg-agent-bench--poll-step-async emacs-info remaining-polls nil)))
+Return a futur resolving to `done' or `timeout'.
+Uses a flat timer loop with a single futur so long-running benchmarks
+never accumulate nested futur chains or overflow `max-lisp-eval-depth'."
+  (let ((fut (futur-new #'ignore))
+        (remaining (ceiling (/ (float timeout) ekg-agent-bench-poll-interval)))
+        (log-buf nil))
+    (cl-labels
+        ((schedule-next ()
+           (if (<= remaining 0)
+               (futur-deliver-value fut 'timeout)
+             (run-at-time ekg-agent-bench-poll-interval nil #'poll-once)))
+         (poll-once ()
+           (cl-decf remaining)
+           (if (not log-buf)
+               (futur-bind
+                (ekg-agent-bench--eval-async
+                 emacs-info
+                 "(let ((buf (car (seq-filter
+                                   (lambda (b) (string-match-p \"\\\\*ekg agent log:\" (buffer-name b)))
+                                   (buffer-list)))))
+                    (if buf (buffer-name buf) \"nil\"))")
+                (lambda (found)
+                  (let ((buf-name (when (and found
+                                             (not (equal found "nil"))
+                                             (> (length found) 2)
+                                             (eq (aref found 0) ?\"))
+                                    (read found))))
+                    (setq log-buf buf-name)
+                    (schedule-next))
+                  nil)
+                (lambda (err)
+                  (futur-deliver-failure fut err)
+                  nil))
+             (futur-bind
+              (ekg-agent-bench--eval-async
+               emacs-info
+               (format "(if (and (get-buffer %S)
+                                 (buffer-local-value 'ekg-agent--running-p
+                                                     (get-buffer %S)))
+                            \"running\" \"stopped\")"
+                       log-buf log-buf))
+              (lambda (result)
+                (if (equal result "\"running\"")
+                    (schedule-next)
+                  (futur-deliver-value fut 'done))
+                nil)
+              (lambda (err)
+                (futur-deliver-failure fut err)
+                nil)))))
+      (schedule-next))
+    fut))
 
 (defun ekg-agent-bench--extract-metrics-async (emacs-info)
   "Async version of `ekg-agent-bench--extract-metrics' for EMACS-INFO.
@@ -1805,7 +1820,8 @@ structs.  When RUN-DIR is non-nil, export debug JSON per task there."
                       emacs-info group-setup task run-dir)
                      (lambda (val)
                        (ekg-agent-bench--stop-emacs emacs-info)
-                       (record-and-continue idx val))
+                       (record-and-continue idx val)
+                       nil)
                      (lambda (err)
                        (ekg-agent-bench--stop-emacs emacs-info)
                        (ekg-agent-bench--safe-message
@@ -1813,7 +1829,9 @@ structs.  When RUN-DIR is non-nil, export debug JSON per task there."
                        (record-and-continue
                         idx
                         (ekg-agent-bench--make-error-result
-                         task-name (format "%S" err) split)))))
+                         task-name (format "%S" err) split))
+                       nil))
+                    nil)
                   (lambda (start-err)
                     (ekg-agent-bench--safe-message
                      "bench: daemon start failed for %s: %S"
@@ -1823,7 +1841,8 @@ structs.  When RUN-DIR is non-nil, export debug JSON per task there."
                      (ekg-agent-bench--make-error-result
                       task-name
                       (format "Daemon start failed: %S" start-err)
-                      split))))))))
+                      split))
+                    nil))))))
         (dotimes (_ (min max-workers total))
           (launch-next))))))
 

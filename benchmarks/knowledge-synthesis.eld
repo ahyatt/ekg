@@ -32,16 +32,21 @@
    :verify-task
    (progn
 ;; The popup result should mention key facts from all three notes.
-(and (get-buffer "*ekg agent result*")
-     (with-current-buffer "*ekg agent result*"
-       (let ((content (downcase (buffer-string))))
-         (and
-           ;; Tech stack.
-           (string-match-p "python" content)
-           ;; API limit (may be formatted as "1000" or "1,000").
-           (string-match-p "1[,.]?000" content)
-           ;; Contact: should suggest Bob since Alice is on vacation.
-           (string-match-p "bob" content)))))
+(let ((buf (or (get-buffer "*ekg agent result*")
+               (seq-find (lambda (b)
+                           (string-match-p "\\`\\*ekg agent result"
+                                           (buffer-name b)))
+                         (buffer-list)))))
+  (and buf
+       (with-current-buffer buf
+         (let ((content (downcase (buffer-string))))
+           (and
+             ;; Tech stack.
+             (string-match-p "python" content)
+             ;; API limit (may be formatted as "1000" or "1,000").
+             (string-match-p "1[,.]?000" content)
+             ;; Contact: should suggest Bob since Alice is on vacation.
+             (string-match-p "bob" content))))))
 )
    :verify-memory
    (progn
