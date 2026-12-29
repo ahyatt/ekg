@@ -137,6 +137,14 @@ deadline for that final turn."
   :type 'number
   :group 'ekg-agent)
 
+(defcustom ekg-agent-max-iterations nil
+  "Optional maximum number of LLM iterations per agent session.
+When a positive integer, the session stops cleanly if the iteration
+count exceeds this limit.  When nil, no iteration cap is applied."
+  :type '(choice (const :tag "Unlimited" nil)
+                 (integer :tag "Max iterations"))
+  :group 'ekg-agent)
+
 (defcustom ekg-agent-max-subagent-depth 2
   "Maximum nesting depth for `run_subagent' calls."
   :type 'integer
@@ -383,8 +391,15 @@ Should not include information about adding tasks for users to do."
   "List of active tool subprocesses, for force cancellation.")
 
 (defvar-local ekg-agent--tool-call-history nil
-  "Successful tool calls in the current agent run, newest first.
-Each entry is a plist with :name, :args, :result, and :time.")
+  "Completed tool calls in the current agent run, newest first.
+Each entry is a plist with :name, :args, :result, :ok,
+:duration-seconds, and :time.")
+
+(defvar-local ekg-agent--turn-metrics nil
+  "Per-turn LLM telemetry plists in the current agent run, newest first.")
+
+(defvar-local ekg-agent--max-iterations nil
+  "Effective maximum LLM iterations for the current agent session, or nil.")
 
 (defvar-local ekg-agent--hidden-result-buffers nil
   "Hidden temporary result buffers created during the current agent run.")
@@ -1577,14 +1592,23 @@ strings."
     (when args
       (ekg-agent--log "Tool %s args: %S" tool-name args))))
 
+(defun ekg-agent--tool-call-ok-p (call)
+  "Return non-nil if tool history entry CALL succeeded."
+  (if (plist-member call :ok)
+      (plist-get call :ok)
+    t))
+
 (defun ekg-agent--last-tool-name ()
   "Return the most recently completed successful tool name."
-  (plist-get (car ekg-agent--tool-call-history) :name))
+  (when-let* ((call (cl-find-if #'ekg-agent--tool-call-ok-p
+                                ekg-agent--tool-call-history)))
+    (plist-get call :name)))
 
 (defun ekg-agent--tool-called-p (tool-name)
   "Return non-nil if TOOL-NAME completed successfully in this run."
   (cl-some (lambda (call)
-             (string= (plist-get call :name) tool-name))
+             (and (ekg-agent--tool-call-ok-p call)
+                  (string= (plist-get call :name) tool-name)))
            ekg-agent--tool-call-history))
 
 (defun ekg-agent--any-tool-called-p (tool-names)
@@ -1602,17 +1626,20 @@ strings."
   "Return non-nil if any tool in TOOL-NAMES is available."
   (cl-some #'ekg-agent--tool-available-p tool-names))
 
-(defun ekg-agent--record-tool-completion (log-buf tool-name result &optional args)
-  "Record TOOL-NAME with ARGS as complete in LOG-BUF unless RESULT is an error."
+(defun ekg-agent--record-tool-completion (log-buf tool-name result
+                                                   &optional args duration-seconds)
+  "Record TOOL-NAME with ARGS, RESULT, and optional DURATION-SECONDS in LOG-BUF."
   (when (and (buffer-live-p log-buf)
-             (stringp result)
-             (not (string-prefix-p "Error:" result)))
-    (with-current-buffer log-buf
-      (push (list :name tool-name
-                  :args args
-                  :result result
-                  :time (float-time))
-            ekg-agent--tool-call-history))))
+             (stringp result))
+    (let ((ok (not (string-prefix-p "Error:" result))))
+      (with-current-buffer log-buf
+        (push (list :name tool-name
+                    :args args
+                    :result result
+                    :ok ok
+                    :duration-seconds duration-seconds
+                    :time (float-time))
+              ekg-agent--tool-call-history)))))
 
 (defun ekg-agent--repeated-status-tool-p (log-buf tool-name)
   "Return non-nil if TOOL-NAME is a repeated status update in LOG-BUF."
@@ -1662,6 +1689,7 @@ Tool functions execute in ORIGIN-BUF so that buffer-local state such as
      (if async-p
          (lambda (callback &rest args)
            (let ((marker (ekg-agent--log-tool-start log-buf tool-name))
+                 (start-time (float-time))
                  (called nil)
                  (ekg-agent--current-log-buffer log-buf)
                  (ekg-agent--current-session-buffer session-buf))
@@ -1676,12 +1704,13 @@ Tool functions execute in ORIGIN-BUF so that buffer-local state such as
                             (unless called
                               (setq called t)
                               (let ((sanitized
-                                     (ekg-agent--sanitize-tool-result result)))
+                                     (ekg-agent--sanitize-tool-result result))
+                                    (elapsed (max 0.0 (- (float-time) start-time))))
                                 (ekg-agent--log-tool-done log-buf marker)
                                 (ekg-agent--log-tool-error-result
                                  tool-name sanitized args)
                                 (ekg-agent--record-tool-completion
-                                 log-buf tool-name sanitized args)
+                                 log-buf tool-name sanitized args elapsed)
                                 (let ((ekg-agent--current-session-buffer
                                        session-buf))
                                   (funcall callback sanitized)))))
@@ -1691,16 +1720,18 @@ Tool functions execute in ORIGIN-BUF so that buffer-local state such as
                 (unless called
                   (setq called t)
                   (let ((sanitized
-                         (format "Error: %s" (error-message-string err))))
+                         (format "Error: %s" (error-message-string err)))
+                        (elapsed (max 0.0 (- (float-time) start-time))))
                     (ekg-agent--log-tool-done log-buf marker)
                     (ekg-agent--log-tool-error-result
                      tool-name sanitized args)
                     (ekg-agent--record-tool-completion
-                     log-buf tool-name sanitized args)
+                     log-buf tool-name sanitized args elapsed)
                     (let ((ekg-agent--current-session-buffer session-buf))
                       (funcall callback sanitized))))))))
        (lambda (&rest args)
          (let ((marker (ekg-agent--log-tool-start log-buf tool-name))
+               (start-time (float-time))
                (ekg-agent--current-log-buffer log-buf))
            (condition-case err
                (let ((result
@@ -1712,21 +1743,23 @@ Tool functions execute in ORIGIN-BUF so that buffer-local state such as
                           (ekg-agent--call-tool-function
                            original-fn args origin-buf task-directory)))))
                  (let ((sanitized
-                        (ekg-agent--sanitize-tool-result result)))
+                        (ekg-agent--sanitize-tool-result result))
+                       (elapsed (max 0.0 (- (float-time) start-time))))
                    (ekg-agent--log-tool-done log-buf marker)
                    (ekg-agent--log-tool-error-result
                     tool-name sanitized args)
                    (ekg-agent--record-tool-completion
-                    log-buf tool-name sanitized args)
+                    log-buf tool-name sanitized args elapsed)
                    sanitized))
              (error
               (let ((sanitized
-                     (format "Error: %s" (error-message-string err))))
+                     (format "Error: %s" (error-message-string err)))
+                    (elapsed (max 0.0 (- (float-time) start-time))))
                 (ekg-agent--log-tool-done log-buf marker)
                 (ekg-agent--log-tool-error-result
                  tool-name sanitized args)
                 (ekg-agent--record-tool-completion
-                 log-buf tool-name sanitized args)
+                 log-buf tool-name sanitized args elapsed)
                 sanitized))))))
      :name (llm-tool-name tool)
      :description (llm-tool-description tool)
@@ -3807,6 +3840,160 @@ Return non-nil when a naming request was scheduled."
      (ekg-agent--debug-tool-options-to-json
       (llm-chat-prompt-tool-options prompt)))))
 
+(defun ekg-agent--estimate-value-chars (value)
+  "Return an estimated character count for prompt VALUE."
+  (cond
+   ((null value) 0)
+   ((stringp value) (length value))
+   ((llm-provider-utils-tool-use-p value)
+    (+ (length (or (llm-provider-utils-tool-use-name value) ""))
+       (length (format "%S" (llm-provider-utils-tool-use-args value)))))
+   ((llm-chat-prompt-tool-result-p value)
+    (+ (length (or (llm-chat-prompt-tool-result-tool-name value) ""))
+       (ekg-agent--estimate-value-chars
+        (llm-chat-prompt-tool-result-result value))))
+   ((consp value)
+    (+ (ekg-agent--estimate-value-chars (car value))
+       (ekg-agent--estimate-value-chars (cdr value))))
+   (t (length (format "%S" value)))))
+
+(defun ekg-agent--estimate-prompt-chars (prompt)
+  "Return an estimated character count for PROMPT context and interactions."
+  (if (not prompt)
+      0
+    (let ((total (ekg-agent--estimate-value-chars
+                  (llm-chat-prompt-context prompt))))
+      (dolist (interaction (llm-chat-prompt-interactions prompt))
+        (cl-incf total
+                 (ekg-agent--estimate-value-chars
+                  (llm-chat-prompt-interaction-content interaction)))
+        (cl-incf total
+                 (ekg-agent--estimate-value-chars
+                  (llm-chat-prompt-interaction-tool-results interaction))))
+      total)))
+
+(defun ekg-agent--snapshot-prompt-metrics (prompt)
+  "Capture context hash and prompt size of PROMPT before sending a turn."
+  (let ((ctx (and prompt (llm-chat-prompt-context prompt))))
+    (list :context-chars (if (stringp ctx) (length ctx) 0)
+          :context-hash (and (stringp ctx) (md5 ctx))
+          :prompt-chars (ekg-agent--estimate-prompt-chars prompt))))
+
+(defun ekg-agent--record-turn-metric (log-buf iteration start-time prompt result status
+                                              &optional prompt-snapshot)
+  "Record per-turn LLM telemetry in LOG-BUF for ITERATION.
+START-TIME is the float time before the LLM request, PROMPT is the
+active chat prompt, RESULT is the multi-output plist (or nil on error),
+STATUS is a short status string such as \"ok\" or \"error\", and
+PROMPT-SNAPSHOT is an optional plist from `ekg-agent--snapshot-prompt-metrics'."
+  (when (and log-buf (buffer-live-p log-buf))
+    (let* ((end-time (float-time))
+           (snap (or prompt-snapshot (ekg-agent--snapshot-prompt-metrics prompt)))
+           (tool-results (and (listp result) (plist-get result :tool-results)))
+           (text (and (listp result) (plist-get result :text)))
+           (entry
+            (list :iteration iteration
+                  :start-time start-time
+                  :end-time end-time
+                  :latency-seconds (max 0.0 (- end-time start-time))
+                  :input-tokens (and (listp result)
+                                     (plist-get result :input-tokens))
+                  :output-tokens (and (listp result)
+                                      (plist-get result :output-tokens))
+                  :context-chars (plist-get snap :context-chars)
+                  :context-hash (plist-get snap :context-hash)
+                  :prompt-chars (plist-get snap :prompt-chars)
+                  :tool-count (length tool-results)
+                  :has-text (and (null tool-results)
+                                 (stringp text)
+                                 (not (string-empty-p (string-trim text))))
+                  :status status)))
+      (with-current-buffer log-buf
+        (push entry ekg-agent--turn-metrics)))))
+
+(defun ekg-agent--debug-turn-to-json (turn index)
+  "Return a JSON object for per-turn metric TURN at INDEX."
+  (let ((start-time (plist-get turn :start-time))
+        (end-time (plist-get turn :end-time)))
+    (ekg-agent--json-object
+     "index" index
+     "iteration" (plist-get turn :iteration)
+     "start_time" start-time
+     "start_time_iso" (ekg-agent--json-time start-time)
+     "end_time" end-time
+     "end_time_iso" (ekg-agent--json-time end-time)
+     "latency_seconds" (plist-get turn :latency-seconds)
+     "input_tokens" (plist-get turn :input-tokens)
+     "output_tokens" (plist-get turn :output-tokens)
+     "context_chars" (plist-get turn :context-chars)
+     "context_hash" (plist-get turn :context-hash)
+     "prompt_chars" (plist-get turn :prompt-chars)
+     "tool_count" (plist-get turn :tool-count)
+     "has_text" (ekg-agent--json-bool (plist-get turn :has-text))
+     "status" (plist-get turn :status))))
+
+(defun ekg-agent--debug-metrics-to-json (turns history)
+  "Compute aggregate flight-recorder metrics from chronological TURNS and HISTORY."
+  (let ((total-in 0)
+        (total-out 0)
+        (has-in nil)
+        (has-out nil)
+        (total-llm-lat 0.0)
+        (peak-prompt 0)
+        (final-prompt 0)
+        (context-mutations 0)
+        (prev-ctx-hash nil)
+        (plain-text-turns 0)
+        (ok-tools 0)
+        (err-tools 0)
+        (total-tool-dur 0.0))
+    (dolist (turn turns)
+      (when-let* ((in-tok (plist-get turn :input-tokens)))
+        (when (numberp in-tok)
+          (setq has-in t)
+          (cl-incf total-in in-tok)))
+      (when-let* ((out-tok (plist-get turn :output-tokens)))
+        (when (numberp out-tok)
+          (setq has-out t)
+          (cl-incf total-out out-tok)))
+      (when-let* ((lat (plist-get turn :latency-seconds)))
+        (when (numberp lat)
+          (setq total-llm-lat (+ total-llm-lat lat))))
+      (when-let* ((pc (plist-get turn :prompt-chars)))
+        (when (numberp pc)
+          (setq peak-prompt (max peak-prompt pc)
+                final-prompt pc)))
+      (let ((ctx-hash (plist-get turn :context-hash)))
+        (when ctx-hash
+          (when (and prev-ctx-hash (not (equal prev-ctx-hash ctx-hash)))
+            (cl-incf context-mutations))
+          (setq prev-ctx-hash ctx-hash)))
+      (when (plist-get turn :has-text)
+        (cl-incf plain-text-turns)))
+    (dolist (entry history)
+      (if (ekg-agent--tool-call-ok-p entry)
+          (cl-incf ok-tools)
+        (cl-incf err-tools))
+      (when-let* ((dur (plist-get entry :duration-seconds)))
+        (when (numberp dur)
+          (setq total-tool-dur (+ total-tool-dur dur)))))
+    (ekg-agent--json-object
+     "turn_count" (length turns)
+     "total_input_tokens" (if has-in total-in nil)
+     "total_output_tokens" (if has-out total-out nil)
+     "total_tokens" (if (or has-in has-out) (+ total-in total-out) nil)
+     "total_llm_latency_seconds" total-llm-lat
+     "peak_prompt_chars" peak-prompt
+     "final_prompt_chars" final-prompt
+     "context_mutations" context-mutations
+     "plain_text_turns" plain-text-turns
+     "total_tool_calls" (length history)
+     "successful_tool_calls" ok-tools
+     "failed_tool_calls" err-tools
+     "total_tool_duration_seconds" total-tool-dur
+     "wall_time_seconds" (when (numberp ekg-agent--execution-start)
+                           (max 0.0 (- (float-time) ekg-agent--execution-start))))))
+
 (defun ekg-agent--debug-history-entry-to-json (entry index)
   "Return a JSON object for tool history ENTRY at INDEX."
   (let ((time (plist-get entry :time))
@@ -3817,6 +4004,8 @@ Return non-nil when a naming request was scheduled."
      "args" (ekg-agent--json-safe-value (plist-get entry :args))
      "result" (ekg-agent--json-safe-value result)
      "result_char_count" (if (stringp result) (length result) nil)
+     "ok" (ekg-agent--json-bool (ekg-agent--tool-call-ok-p entry))
+     "duration_seconds" (plist-get entry :duration-seconds)
      "time" time
      "time_iso" (ekg-agent--json-time time))))
 
@@ -3824,6 +4013,8 @@ Return non-nil when a naming request was scheduled."
   "Return agent configuration values relevant to debugging."
   (ekg-agent--json-object
    "timeout_seconds" ekg-agent-timeout-seconds
+   "max_iterations" (ekg-agent--json-safe-value
+                     (or ekg-agent--max-iterations ekg-agent-max-iterations))
    "status_reminder_seconds" ekg-agent-status-reminder-seconds
    "llm_max_retries" ekg-agent-llm-max-retries
    "llm_retry_base_delay" ekg-agent-llm-retry-base-delay
@@ -3846,7 +4037,8 @@ Return non-nil when a naming request was scheduled."
           (and (buffer-live-p ekg-agent--origin-buffer)
                (buffer-local-value 'default-directory
                                    ekg-agent--origin-buffer)))
-         (history (reverse ekg-agent--tool-call-history)))
+         (history (reverse ekg-agent--tool-call-history))
+         (turns (reverse ekg-agent--turn-metrics)))
     (ekg-agent--json-object
      "schema" "ekg-agent-debug-session"
      "schema_version" 1
@@ -3857,6 +4049,7 @@ Return non-nil when a naming request was scheduled."
       "buffer_name" (buffer-name)
       "running" (ekg-agent--json-bool ekg-agent--running-p)
       "cancelled" (ekg-agent--json-bool ekg-agent--cancelled-p)
+      "subagent_depth" ekg-agent--subagent-depth
       "current_activity" (ekg-agent--json-safe-value
                           ekg-agent--current-activity)
       "origin_buffer_name" (ekg-agent--json-safe-value origin-name)
@@ -3876,6 +4069,12 @@ Return non-nil when a naming request was scheduled."
                          (and ekg-agent--current-request
                               (format "%S" ekg-agent--current-request))))
      "configuration" (ekg-agent--debug-config-to-json)
+     "metrics" (ekg-agent--debug-metrics-to-json turns history)
+     "turns"
+     (ekg-agent--json-array
+      (cl-loop for turn in turns
+               for index from 0
+               collect (ekg-agent--debug-turn-to-json turn index)))
      "prompt" (ekg-agent--debug-prompt-to-json ekg-agent--prompt)
      "tool_call_history"
      (ekg-agent--json-array
@@ -4050,7 +4249,7 @@ log output may be redirected to a shared display buffer."
 (cl-defun ekg-agent--iterate (prompt iteration-num
                                      &key status-callback end-tools deadline
                                      timeout-final provider task-id
-                                     log-buffer state-buffer)
+                                     log-buffer state-buffer max-iterations)
   "Run an iteration of the ekg agent with PROMPT and ITERATION-NUM.
 
 PROMPT is the chat prompt for the LLM.
@@ -4079,6 +4278,9 @@ LOG-BUFFER, when non-nil, receives this session's log output instead of
 the session buffer.  STATE-BUFFER, when non-nil, is the buffer that
 holds the session state; otherwise a hidden buffer is created when
 LOG-BUFFER is supplied.
+
+MAX-ITERATIONS, when a positive integer, overrides
+`ekg-agent-max-iterations' for this session.
 
 This is to start, and after every tool call to continue the agent
 session.  At iteration 0 the log buffer is created and
@@ -4131,6 +4333,9 @@ session.  At iteration 0 the log buffer is created and
           (setq ekg-agent--current-request nil)
           (setq ekg-agent--tool-processes nil)
           (setq ekg-agent--tool-call-history nil)
+          (setq ekg-agent--turn-metrics nil)
+          (setq ekg-agent--max-iterations
+                (or max-iterations ekg-agent-max-iterations))
           (setq ekg-agent--hidden-result-buffers nil)
           (setq ekg-agent--status-callback status-callback)
           (setq ekg-agent--last-error nil)
@@ -4165,95 +4370,116 @@ session.  At iteration 0 the log buffer is created and
            (display-buf (ekg-agent--log-target-buffer log-buf))
            (ekg-agent--current-log-buffer display-buf)
            (ekg-agent--current-session-buffer log-buf)
+           (max-iter (or max-iterations
+                         (and (buffer-live-p log-buf)
+                              (buffer-local-value 'ekg-agent--max-iterations
+                                                  log-buf))
+                         ekg-agent-max-iterations))
            (expired (and deadline (> (float-time) deadline)))
            (deadline-timer nil))
-      (when (and expired (not timeout-final))
-        (ekg-agent--log "Timeout reached; requesting final state note.")
-        (ekg-agent--prompt-append-user-message
-         prompt (ekg-agent--timeout-warning-message))
-        (setq timeout-final t
-              deadline (+ (float-time)
-                          (max 1 (or ekg-agent-timeout-grace-seconds 60)))))
-      (ekg-agent--maybe-remind-status-update prompt)
-      (when (and (integerp ekg-agent-llm-max-tokens)
-                 (> ekg-agent-llm-max-tokens 0)
-                 (not (llm-chat-prompt-max-tokens prompt)))
-        (setf (llm-chat-prompt-max-tokens prompt)
-              ekg-agent-llm-max-tokens))
-      (when (and display-buf (buffer-live-p display-buf))
-        (when (eq log-buf display-buf)
-          (with-current-buffer display-buf
-            (setq ekg-agent--current-activity "Waiting for LLM response…")
-            (force-mode-line-update)))
-        (ekg-agent--log "⟳ Waiting for LLM response…"))
-      (condition-case err
-          (let* ((request
-                   (progn
-                     (setq deadline-timer
-                           (ekg-agent--make-deadline-timer
-                            log-buf deadline status-callback))
-                     (ekg-agent--llm-chat-async-with-retry
-                      (or provider (ekg-agent--provider))
-                      prompt
-                      (lambda (result)
-                        (when deadline-timer
-                          (cancel-timer deadline-timer)
-                          (setq deadline-timer nil))
-                        (let ((ekg-agent--current-log-buffer display-buf)
-                              (ekg-agent--current-session-buffer log-buf))
-                          (condition-case err
-                              (ekg-agent--handle-llm-result
-                               result
-                               prompt
-                               iteration-num
-                               status-callback
-                               end-tools
-                               deadline
-                               timeout-final
-                               log-buf
-                               provider)
-                            (error
-                             (when (ekg-agent--set-stopped log-buf)
-                               (ekg-agent--log "Error in callback: %s"
-                                               (error-message-string err))
-                               (when status-callback
-                                 (funcall status-callback 'error)))))))
-                      (lambda (type err)
-                        (when deadline-timer
-                          (cancel-timer deadline-timer)
-                          (setq deadline-timer nil))
-                        (let ((ekg-agent--current-log-buffer display-buf)
-                              (ekg-agent--current-session-buffer log-buf))
-                          (if (ekg-agent--recover-unknown-tool-error
-                               err prompt log-buf)
-                              (with-current-buffer log-buf
-                                (ekg-agent--iterate
-                                 prompt (+ 1 iteration-num)
-                                 :status-callback status-callback
-                                 :end-tools end-tools
-                                 :deadline deadline
-                                 :timeout-final timeout-final
-                                 :provider provider))
-                            (when (ekg-agent--set-stopped log-buf)
-                              (with-current-buffer log-buf
-                                (setq ekg-agent--last-error (cons type err)))
-                              (ekg-agent--log "LLM error (%s): %s" type err)
-                              (when status-callback
-                                (funcall status-callback 'error))))))
-                      t
-                      log-buf))))
+      (if (and (integerp max-iter)
+               (> max-iter 0)
+               (> iteration-num max-iter))
+          (when (ekg-agent--set-stopped log-buf)
+            (ekg-agent--log "Max iterations (%d) reached; stopping agent."
+                            max-iter)
+            (when status-callback
+              (funcall status-callback "stopped by max iterations")))
+        (when (and expired (not timeout-final))
+          (ekg-agent--log "Timeout reached; requesting final state note.")
+          (ekg-agent--prompt-append-user-message
+           prompt (ekg-agent--timeout-warning-message))
+          (setq timeout-final t
+                deadline (+ (float-time)
+                            (max 1 (or ekg-agent-timeout-grace-seconds 60)))))
+        (ekg-agent--maybe-remind-status-update prompt)
+        (when (and (integerp ekg-agent-llm-max-tokens)
+                   (> ekg-agent-llm-max-tokens 0)
+                   (not (llm-chat-prompt-max-tokens prompt)))
+          (setf (llm-chat-prompt-max-tokens prompt)
+                ekg-agent-llm-max-tokens))
+        (when (and display-buf (buffer-live-p display-buf))
+          (when (eq log-buf display-buf)
+            (with-current-buffer display-buf
+              (setq ekg-agent--current-activity "Waiting for LLM response…")
+              (force-mode-line-update)))
+          (ekg-agent--log "⟳ Waiting for LLM response…"))
+        (condition-case err
+            (let* ((turn-start-time (float-time))
+                   (turn-snapshot (ekg-agent--snapshot-prompt-metrics prompt))
+                   (request
+                     (progn
+                       (setq deadline-timer
+                             (ekg-agent--make-deadline-timer
+                              log-buf deadline status-callback))
+                       (ekg-agent--llm-chat-async-with-retry
+                        (or provider (ekg-agent--provider))
+                        prompt
+                        (lambda (result)
+                          (when deadline-timer
+                            (cancel-timer deadline-timer)
+                            (setq deadline-timer nil))
+                          (ekg-agent--record-turn-metric
+                           log-buf iteration-num turn-start-time prompt result "ok"
+                           turn-snapshot)
+                          (let ((ekg-agent--current-log-buffer display-buf)
+                                (ekg-agent--current-session-buffer log-buf))
+                            (condition-case err
+                                (ekg-agent--handle-llm-result
+                                 result
+                                 prompt
+                                 iteration-num
+                                 status-callback
+                                 end-tools
+                                 deadline
+                                 timeout-final
+                                 log-buf
+                                 provider)
+                              (error
+                               (when (ekg-agent--set-stopped log-buf)
+                                 (ekg-agent--log "Error in callback: %s"
+                                                 (error-message-string err))
+                                 (when status-callback
+                                   (funcall status-callback 'error)))))))
+                        (lambda (type err)
+                          (when deadline-timer
+                            (cancel-timer deadline-timer)
+                            (setq deadline-timer nil))
+                          (ekg-agent--record-turn-metric
+                           log-buf iteration-num turn-start-time prompt nil "error"
+                           turn-snapshot)
+                          (let ((ekg-agent--current-log-buffer display-buf)
+                                (ekg-agent--current-session-buffer log-buf))
+                            (if (ekg-agent--recover-unknown-tool-error
+                                 err prompt log-buf)
+                                (with-current-buffer log-buf
+                                  (ekg-agent--iterate
+                                   prompt (+ 1 iteration-num)
+                                   :status-callback status-callback
+                                   :end-tools end-tools
+                                   :deadline deadline
+                                   :timeout-final timeout-final
+                                   :provider provider))
+                              (when (ekg-agent--set-stopped log-buf)
+                                (with-current-buffer log-buf
+                                  (setq ekg-agent--last-error (cons type err)))
+                                (ekg-agent--log "LLM error (%s): %s" type err)
+                                (when status-callback
+                                  (funcall status-callback 'error))))))
+                        t
+                        log-buf))))
             (when (buffer-live-p log-buf)
               (with-current-buffer log-buf
                 (if ekg-agent--running-p
                     (setq ekg-agent--current-request request)
                   (ignore-errors (llm-cancel-request request))))))
-        (error
-         (when deadline-timer
-           (cancel-timer deadline-timer))
-         (when (ekg-agent--set-stopped log-buf)
-           (ekg-agent--log "Error starting LLM request: %s"
-                           (error-message-string err))
-           (when status-callback (funcall status-callback 'error))))))))
+          (error
+           (when deadline-timer
+             (cancel-timer deadline-timer))
+           (when (ekg-agent--set-stopped log-buf)
+             (ekg-agent--log "Error starting LLM request: %s"
+                             (error-message-string err))
+             (when status-callback (funcall status-callback 'error)))))))))
 
 (defun ekg-agent-continue (message)
   "Continue the agent from where it left off.

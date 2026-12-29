@@ -11,6 +11,8 @@
  (
   (
    :name "delegate-to-subagent"
+   :split held-out
+   :tags (subagent memory)
    :description "Ask the agent to delegate file creation to a subagent. Verify the parent stored context in ekg for the subagent to find, and the subagent produced output following conventions.
 "
    :setup
