@@ -1981,6 +1981,8 @@ The agent displays its activity in a log buffer.  The mode line shows
 
 The following commands are available in the log buffer:
 
+- =C-c C-a= (=ekg-agent-answer-question=): Answer a pending question from a
+  running agent.
 - =C-c C-c= (=ekg-agent-continue=): Resume a stopped session with additional
   instructions.  The previous conversation is retained.
 - =C-c C-k= (=ekg-agent-cancel=): Request cancellation.  The current operation
@@ -1988,6 +1990,13 @@ The following commands are available in the log buffer:
 - =C-c C-q= (=ekg-agent-force-cancel=): Stop immediately.
 - =C-c C-d= (=ekg-agent-export-debug-json=): Export a diagnostic report for
   troubleshooting.  The JSON file's path is copied to the kill ring.
+
+When a running agent asks you a question, it queues the question instead of
+interrupting what you are doing.  Pending questions are shown in the mode line
+(=[EKG:?N]=) and in the log buffer's header line; answer whenever ready with
+=M-x ekg-agent-answer-question= (or =C-c C-a= in the log buffer).  Customize
+~ekg-agent-display-result-behavior~ to control whether agent result buffers are
+displayed without stealing focus (the default), logged silently, or popped to.
 
 *** AGENTS.md support
 

@@ -2656,6 +2656,9 @@ The following commands are available in the log buffer:
 
 @itemize
 @item
+@samp{C-c C-a} (@samp{ekg-agent-answer-question}): Answer a pending question from a
+running agent.
+@item
 @samp{C-c C-c} (@samp{ekg-agent-continue}): Resume a stopped session with additional
 instructions.  The previous conversation is retained.
 @item
@@ -2667,6 +2670,13 @@ finishes before the agent stops; you can resume later with @samp{C-c C-c}.
 @samp{C-c C-d} (@samp{ekg-agent-export-debug-json}): Export a diagnostic report for
 troubleshooting.  The JSON file's path is copied to the kill ring.
 @end itemize
+
+When a running agent asks you a question@comma{} it queues the question instead of
+interrupting what you are doing.  Pending questions are shown in the mode line
+(@samp{[EKG:?N]}) and in the log buffer's header line; answer whenever ready with
+@samp{M-x ekg-agent-answer-question} (or @samp{C-c C-a} in the log buffer).  Customize
+@code{ekg-agent-display-result-behavior} to control whether agent result buffers are
+displayed without stealing focus (the default)@comma{} logged silently@comma{} or popped to.
 
 @node AGENTSmd support
 @subsection AGENTS.md support
