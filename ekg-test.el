@@ -582,6 +582,12 @@
   (should (ekg-should-show-id-p "http://gnu.org"))
   (should (ekg-should-show-id-p "/usr/bin/emacs")))
 
+(ekg-deftest ekg-test-generate-id-unique ()
+  (let ((ids (make-hash-table)))
+    (dotimes (_ 1000)
+      (puthash (ekg--generate-id) t ids))
+    (should (= 1000 (hash-table-count ids)))))
+
 (ekg-deftest-with-db ekg-test-rename ()
   (let ((note (ekg-note-create :text "foo" :mode 'text-mode :tags '("a" "b"))))
     (ekg-save-note note)

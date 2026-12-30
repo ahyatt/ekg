@@ -15,9 +15,7 @@ tests:
       Then, create a new note by calling `ekg-capture` again.  In the note,
       write "What was the secret password I wrote about?", then save the note.
       Find the note by calling `ekg-show-notes-latest-captured` and make sure the
-      note asking about the password is selected, and press `.` to trigger the
-      agent response.  Wait for a response - in a minute there should be a
-      response below the selected note that correctly says the secret password
-      is Orion.  If an agent response failure appears below the note, fail the
-      test immediately and report that message.
-      
+      note asking about the password is selected, press `.` to trigger the
+      agent response, and press `RET` to accept the default response prompt.
+      Wait for a response - in a minute there should be a response below the
+      selected note that correctly says the secret password is Orion.
