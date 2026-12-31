@@ -3932,8 +3932,9 @@ PROMPT-SNAPSHOT is an optional plist from `ekg-agent--snapshot-prompt-metrics'."
      "has_text" (ekg-agent--json-bool (plist-get turn :has-text))
      "status" (plist-get turn :status))))
 
-(defun ekg-agent--debug-metrics-to-json (turns history)
-  "Compute aggregate flight-recorder metrics from chronological TURNS and HISTORY."
+(defun ekg-agent--debug-metrics-to-json (turn-list history)
+  "Compute aggregate flight-recorder metrics from TURN-LIST and HISTORY.
+TURN-LIST is in chronological order."
   (let ((total-in 0)
         (total-out 0)
         (has-in nil)
@@ -3947,7 +3948,7 @@ PROMPT-SNAPSHOT is an optional plist from `ekg-agent--snapshot-prompt-metrics'."
         (ok-tools 0)
         (err-tools 0)
         (total-tool-dur 0.0))
-    (dolist (turn turns)
+    (dolist (turn turn-list)
       (when-let* ((in-tok (plist-get turn :input-tokens)))
         (when (numberp in-tok)
           (setq has-in t)
@@ -3978,7 +3979,7 @@ PROMPT-SNAPSHOT is an optional plist from `ekg-agent--snapshot-prompt-metrics'."
         (when (numberp dur)
           (setq total-tool-dur (+ total-tool-dur dur)))))
     (ekg-agent--json-object
-     "turn_count" (length turns)
+     "turn_count" (length turn-list)
      "total_input_tokens" (if has-in total-in nil)
      "total_output_tokens" (if has-out total-out nil)
      "total_tokens" (if (or has-in has-out) (+ total-in total-out) nil)
