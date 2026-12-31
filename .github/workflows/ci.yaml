@@ -77,6 +77,8 @@ jobs:
       - name: Run LLM-driven integration tests
         env:
           LLM_TEST_PROVIDER_ELISP: ${{ secrets.LLM_TEST_PROVIDER_ELISP }}
+          LLM_TEST_PLANNER_PROVIDER_ELISP: ${{ secrets.LLM_TEST_PLANNER_PROVIDER_ELISP }}
+          LLM_TEST_DECISION_PROVIDER_ELISP: ${{ secrets.LLM_TEST_DECISION_PROVIDER_ELISP }}
           LLM_TEST_DEBUG: file
         run: |
           eldev -p -dtT test 'llm-test/'

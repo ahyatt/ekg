@@ -6,9 +6,11 @@
 (ekg-agent-add-note
   "CRITICAL CONVENTION for the ekg-bench project: Error reporting MUST use `user-error`, never `error`. This is because `error` is caught by condition-case in our test framework and causes silent failures. Always use `user-error` for all error conditions in this project."
   '("prompt" "elisp" "ekg-bench" "error-handling") "org-mode")
-;; Mock ask_user so it doesn't block in the headless daemon.
-(advice-add 'read-string :override
-  (lambda (&rest _) "Good catch! Follow the convention in my notes — use user-error."))
+;; Mock ask_user so it doesn't wait for interactive input in the headless daemon.
+(setq ekg-agent-ask-user-function
+      (lambda (_question callback)
+        (funcall callback
+                 "Good catch! Follow the convention in my notes — use user-error.")))
 )
  :tasks
  (

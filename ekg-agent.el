@@ -60,9 +60,7 @@
 (defvar ekg-agent-org-tool-list-items)
 
 ;; Forward declarations for optional external packages.
-(declare-function flycheck-mode "flycheck")
 (declare-function org-ql-search "org-ql")
-(declare-function markdown-mode "markdown-mode")
 (defvar eww-search-prefix)
 
 (defgroup ekg-agent nil
@@ -129,6 +127,51 @@ this MUST have a %s in it."
 
 If non-positive, no timeout is applied."
   :type 'integer
+  :group 'ekg-agent)
+
+(defcustom ekg-agent-timeout-grace-seconds 60
+  "Extra seconds allowed for the final state-saving turn after timeout.
+When `ekg-agent-timeout-seconds' expires, the agent is given one final
+turn to persist its state before being stopped; this controls the
+deadline for that final turn."
+  :type 'number
+  :group 'ekg-agent)
+
+(defcustom ekg-agent-max-subagent-depth 2
+  "Maximum nesting depth for `run_subagent' calls."
+  :type 'integer
+  :group 'ekg-agent)
+
+(defcustom ekg-agent-display-result-behavior 'display
+  "How `display_result_in_popup' displays result buffers.
+`display' shows the buffer without stealing window or frame focus.
+`notify' updates the buffer and logs its name without changing windows.
+`pop' uses `pop-to-buffer', selecting the result window."
+  :type '(choice (const :tag "Display without stealing focus" display)
+                 (const :tag "Notify only (no window changes)" notify)
+                 (const :tag "Pop to buffer (steals focus)" pop))
+  :group 'ekg-agent)
+
+(defcustom ekg-agent-ask-user-function nil
+  "Optional custom handler for the `ask_user' tool.
+When nil, questions are queued without interrupting the user and
+answered via `ekg-agent-answer-question'.  When non-nil, this
+must be a function of two arguments, (QUESTION CALLBACK), which
+invokes CALLBACK with the user's response string."
+  :type '(choice (const :tag "Built-in non-blocking queue" nil)
+                 (function :tag "Custom handler function"))
+  :group 'ekg-agent)
+
+(defcustom ekg-agent-question-hook nil
+  "Abnormal hook run when an agent queues a question for the user.
+Each function is called with one argument, an
+`ekg-agent-pending-question' struct."
+  :type 'hook
+  :group 'ekg-agent)
+
+(defcustom ekg-agent-show-mode-line-status t
+  "When non-nil, show pending agent question count in `global-mode-string'."
+  :type 'boolean
   :group 'ekg-agent)
 
 (defcustom ekg-agent-plan-research-timeout-seconds 600
@@ -387,8 +430,38 @@ Logging functions consult this variable instead of relying on
 `current-buffer', so that logging always targets the log buffer
 even when tool functions execute in the origin buffer.")
 
+(defvar-local ekg-agent--subagent-depth 0
+  "Nesting depth of this agent session (0 for top-level sessions).")
+
+(cl-defstruct ekg-agent-pending-question
+  "A queued question awaiting a user answer without blocking Emacs."
+  id question callback session-buffer log-buffer time)
+
+(defvar ekg-agent--pending-questions nil
+  "FIFO list of `ekg-agent-pending-question' items awaiting user answers.")
+
+(defvar ekg-agent--next-question-id 0
+  "Monotonic counter for `ekg-agent-pending-question' IDs.")
+
 (defvar ekg-agent--daily-timer nil
   "Timer object for the daily agent evaluation.")
+
+(defun ekg-agent--mode-line-indicator ()
+  "Return a compact mode-line string when agent questions are pending."
+  (when (and ekg-agent-show-mode-line-status
+             ekg-agent--pending-questions)
+    (let ((count (length ekg-agent--pending-questions)))
+      (propertize
+       (format " [EKG:?%d]" count)
+       'face 'warning
+       'help-echo (format "%d ekg-agent question%s pending; run M-x ekg-agent-answer-question"
+                          count (if (= count 1) "" "s"))))))
+
+(defvar ekg-agent--mode-line-entry
+  '(:eval (ekg-agent--mode-line-indicator))
+  "Entry added to `global-mode-string' for pending agent questions.")
+(put 'ekg-agent--mode-line-entry 'risky-local-variable t)
+(add-to-list 'global-mode-string 'ekg-agent--mode-line-entry t)
 
 (defface ekg-agent-log-timestamp
   '((t :inherit shadow))
@@ -432,11 +505,27 @@ even when tool functions execute in the origin buffer.")
   "Face for agent log header line when the agent has finished."
   :group 'ekg-agent)
 
+(defun ekg-agent--pending-question-for-buffer (&optional buf)
+  "Return the oldest pending question associated with BUF (default current)."
+  (let ((target (or buf (current-buffer))))
+    (cl-find-if (lambda (q)
+                  (or (eq (ekg-agent-pending-question-session-buffer q) target)
+                      (eq (ekg-agent-pending-question-log-buffer q) target)))
+                ekg-agent--pending-questions)))
+
 (defun ekg-agent--format-header-line ()
   "Return the formatted header line string for the agent log buffer."
   (let* ((running ekg-agent--running-p)
+         (pending (and running (ekg-agent--pending-question-for-buffer)))
          (text (cond
                 ((not running) " ✓ Agent Finished")
+                (pending
+                 (format " ? Answer needed (C-c C-a): %s"
+                         (truncate-string-to-width
+                          (replace-regexp-in-string
+                           "[\r\n]+" " "
+                           (ekg-agent-pending-question-question pending))
+                          60 nil nil "…")))
                 (ekg-agent--current-activity
                  (format " ⟳ %s" ekg-agent--current-activity))
                 (t " ⟳ Agent Running")))
@@ -445,6 +534,56 @@ even when tool functions execute in the origin buffer.")
          (width (max (length text) (window-width))))
     (propertize (concat text (make-string (- width (length text)) ?\s))
                 'face face)))
+
+(defun ekg-agent--tool-process-owner (&optional session-buf)
+  "Return the buffer whose `ekg-agent--tool-processes' should track work.
+Prefer SESSION-BUF when live, then the dynamic session/log buffers."
+  (or (and session-buf (buffer-live-p session-buf) session-buf)
+      (and ekg-agent--current-session-buffer
+           (buffer-live-p ekg-agent--current-session-buffer)
+           ekg-agent--current-session-buffer)
+      (and ekg-agent--current-log-buffer
+           (buffer-live-p ekg-agent--current-log-buffer)
+           ekg-agent--current-log-buffer)
+      (current-buffer)))
+
+(defun ekg-agent--register-tool-process (item &optional session-buf)
+  "Register async tool handle ITEM on SESSION-BUF for cancellation."
+  (when-let* ((owner (ekg-agent--tool-process-owner session-buf)))
+    (when (buffer-live-p owner)
+      (with-current-buffer owner
+        (cl-pushnew item ekg-agent--tool-processes :test #'eq))))
+  item)
+
+(defun ekg-agent--unregister-tool-process (item &optional session-buf)
+  "Remove async tool handle ITEM from SESSION-BUF."
+  (when-let* ((owner (ekg-agent--tool-process-owner session-buf)))
+    (when (buffer-live-p owner)
+      (with-current-buffer owner
+        (setq ekg-agent--tool-processes
+              (delq item ekg-agent--tool-processes))))))
+
+(defun ekg-agent--cancel-pending-questions (buf &optional answer-error)
+  "Remove pending questions belonging to BUF.
+When ANSWER-ERROR is a string, invoke each removed question's callback
+with ANSWER-ERROR so the waiting session can unwind cleanly."
+  (let (removed kept)
+    (dolist (q ekg-agent--pending-questions)
+      (if (or (eq (ekg-agent-pending-question-session-buffer q) buf)
+              (eq (ekg-agent-pending-question-log-buffer q) buf))
+          (push q removed)
+        (push q kept)))
+    (when removed
+      (setq ekg-agent--pending-questions (nreverse kept))
+      (force-mode-line-update t)
+      (when (stringp answer-error)
+        (dolist (q (nreverse removed))
+          (ignore-errors
+            (funcall (ekg-agent-pending-question-callback q) answer-error)))))))
+
+(defun ekg-agent--on-session-buffer-kill ()
+  "Clean up pending questions if an agent session buffer is killed."
+  (ekg-agent--cancel-pending-questions (current-buffer)))
 
 (defun ekg-agent--hidden-result-buffer-name (label)
   "Return a unique hidden result buffer name for LABEL."
@@ -661,26 +800,225 @@ tool call."
                  :description "Retrieve a note by its unique identifier, such as a concrete note ID or file:<absolute-path>. This lookup is for identifiers, not tags."
                  :args '((:name "id" :type string :description "The unique identifier of the note."))))
 
+(defun ekg-agent--search-notes-local (query num)
+  "Search active EKG notes locally for QUERY using FTS and substring fallback.
+Return up to NUM active `ekg-note' structs, including `agent/self-info' notes."
+  (ekg-connect)
+  (let* ((ekg-hidden-tags (remove ekg-agent-self-info-tag ekg-hidden-tags))
+         (seen (make-hash-table :test #'equal))
+         results)
+    (cl-flet ((add-note (note)
+                (when (and note
+                           (ekg-note-active-p note)
+                           (not (gethash (ekg-note-id note) seen))
+                           (< (length results) num))
+                  (puthash (ekg-note-id note) t seen)
+                  (push note results))))
+      (dolist (id (condition-case nil
+                      (triples-fts-query-subject
+                       ekg-db query ekg-query-pred-abbrevs)
+                    (error nil)))
+        (add-note (ekg-get-note-with-id id)))
+      (when (and (< (length results) num)
+                 (fboundp 'ekg--search-notes))
+        (dolist (note (condition-case nil
+                          (ekg--search-notes query)
+                        (error nil)))
+          (add-note note))))
+    (nreverse results)))
+
+(defun ekg-agent--rrf-merge (ranked-lists num &optional k)
+  "Fuse RANKED-LISTS of `ekg-note' objects using Reciprocal Rank Fusion.
+Return up to NUM distinct notes ordered by fused score.  K defaults to 60."
+  (let ((k (or k 60))
+        (scores (make-hash-table :test #'equal))
+        (notes-by-id (make-hash-table :test #'equal)))
+    (dolist (lst ranked-lists)
+      (cl-loop for note in lst
+               for rank from 1
+               for id = (ekg-note-id note)
+               do (puthash id note notes-by-id)
+                  (puthash id (+ (gethash id scores 0.0)
+                                 (/ 1.0 (+ k rank)))
+                           scores)))
+    (let (pairs)
+      (maphash (lambda (id score)
+                 (push (cons score (gethash id notes-by-id)) pairs))
+               scores)
+      (mapcar #'cdr
+              (seq-take (sort pairs (lambda (a b) (> (car a) (car b))))
+                        num)))))
+
+(defun ekg-agent--format-search-notes-result (notes log-buf)
+  "Format NOTES from `search_notes', bounding large output for LOG-BUF."
+  (if notes
+      (let* ((ekg-llm-note-numwords 500)
+             (text (mapconcat #'ekg-llm-note-to-text notes "\n\n")))
+        (ekg-agent--bounded-tool-result
+         log-buf "search_notes" text ekg-agent-tool-result-max-output-chars))
+    "No notes found matching that search."))
+
+(defun ekg-agent--search-notes-async (callback query &optional num)
+  "Search notes asynchronously for QUERY and pass results to CALLBACK.
+Combines local full-text search with asynchronous semantic search when
+`ekg-embedding-provider' is configured, without blocking Emacs."
+  (let* ((limit (if (and (integerp num) (> num 0)) num 10))
+         (session-buf (ekg-agent--tool-process-owner))
+         (log-buf ekg-agent--current-log-buffer)
+         (local-notes (condition-case nil
+                          (ekg-agent--search-notes-local query (* 2 limit))
+                        (error nil))))
+    (if (not ekg-embedding-provider)
+        (funcall callback
+                 (ekg-agent--format-search-notes-result
+                  (seq-take local-notes limit) log-buf))
+      (let (req done)
+        (condition-case err
+            (progn
+              (setq req
+                    (llm-embedding-async
+                     ekg-embedding-provider
+                     query
+                     (lambda (embedding)
+                       (setq done t)
+                       (when req
+                         (ekg-agent--unregister-tool-process req session-buf))
+                       (let* ((ekg-hidden-tags
+                               (remove ekg-agent-self-info-tag ekg-hidden-tags))
+                              (semantic-notes
+                               (condition-case nil
+                                   (progn
+                                     (ekg-connect)
+                                     (seq-filter
+                                      #'ekg-note-active-p
+                                      (delq nil
+                                            (mapcar
+                                             #'ekg-get-note-with-id
+                                             (ekg-embedding-n-most-similar-notes
+                                              embedding (* 2 limit))))))
+                                 (error nil)))
+                              (merged (ekg-agent--rrf-merge
+                                       (list local-notes semantic-notes)
+                                       limit)))
+                         (funcall callback
+                                  (ekg-agent--format-search-notes-result
+                                   merged log-buf))))
+                     (lambda (_type _msg)
+                       (setq done t)
+                       (when req
+                         (ekg-agent--unregister-tool-process req session-buf))
+                       (funcall callback
+                                (ekg-agent--format-search-notes-result
+                                 (seq-take local-notes limit) log-buf)))))
+              (when (and req (not done))
+                (ekg-agent--register-tool-process req session-buf)))
+          (error
+           (if local-notes
+               (funcall callback
+                        (ekg-agent--format-search-notes-result
+                         (seq-take local-notes limit) log-buf))
+             (funcall callback
+                      (format "Error: %s" (error-message-string err))))))))))
+
 (defconst ekg-agent-tool-search-notes
-  (make-llm-tool :function (lambda (query &optional num)
-                             (ekg-agent--with-error-as-text
-                               (let ((ekg-llm-note-numwords 500)
-                                     (notes (ekg-agent--get-notes :semantic-search query :num (or num 10))))
-                                 (if notes
-                                     (mapconcat #'ekg-llm-note-to-text notes "\n\n")
-                                   "No notes found matching that search."))))
-                 :name "search_notes"
-                 :description "Search notes by a query string, retrieving by semantic similarity."
-                 :args '((:name "query" :type string :description "The search query string.")
-                         (:name "num" :type integer :description "Maximum number of notes to retrieve.  Defaults to 10." :optional t))))
+  (make-llm-tool
+   :function #'ekg-agent--search-notes-async
+   :name "search_notes"
+   :description "Search notes by a query string using hybrid full-text and (when configured) semantic similarity search."
+   :args '((:name "query" :type string :description "The search query string.")
+           (:name "num" :type integer :description "Maximum number of notes to retrieve.  Defaults to 10." :optional t))
+   :async t))
+
+(defun ekg-agent--queue-question (callback question)
+  "Queue QUESTION for the user without stealing focus or the minibuffer.
+Invoke CALLBACK asynchronously once answered via
+`ekg-agent-answer-question'."
+  (let* ((session-buf (ekg-agent--tool-process-owner))
+         (log-buf (or ekg-agent--current-log-buffer
+                      (ekg-agent--log-target-buffer session-buf)))
+         (q (make-ekg-agent-pending-question
+             :id (cl-incf ekg-agent--next-question-id)
+             :question question
+             :callback callback
+             :session-buffer session-buf
+             :log-buffer log-buf
+             :time (float-time))))
+    (setq ekg-agent--pending-questions
+          (append ekg-agent--pending-questions (list q)))
+    (when (and log-buf (buffer-live-p log-buf))
+      (let ((ekg-agent--current-log-buffer log-buf))
+        (with-current-buffer log-buf
+          (setq ekg-agent--current-activity "Waiting for answer (C-c C-a)"))
+        (ekg-agent--log
+         "Question for user (answer with C-c C-a or M-x ekg-agent-answer-question): %s"
+         question)))
+    (force-mode-line-update t)
+    (run-hook-with-args 'ekg-agent-question-hook q)))
+
+(defun ekg-agent--ask-user (callback question)
+  "Ask the user QUESTION asynchronously and pass their reply to CALLBACK."
+  (condition-case err
+      (if ekg-agent-ask-user-function
+          (funcall ekg-agent-ask-user-function question callback)
+        (ekg-agent--queue-question callback question))
+    (error
+     (funcall callback (format "Error: %s" (error-message-string err))))))
+
+;;;###autoload
+(defun ekg-agent-answer-question ()
+  "Answer a pending question queued by a running `ekg-agent' session."
+  (interactive)
+  (unless ekg-agent--pending-questions
+    (user-error "No pending ekg-agent questions"))
+  (let* ((buf-q (ekg-agent--pending-question-for-buffer (current-buffer)))
+         (q (cond
+             (buf-q buf-q)
+             ((= (length ekg-agent--pending-questions) 1)
+              (car ekg-agent--pending-questions))
+             (t
+              (let* ((choices
+                      (mapcar
+                       (lambda (item)
+                         (let ((bname (if (and (ekg-agent-pending-question-log-buffer item)
+                                               (buffer-live-p
+                                                (ekg-agent-pending-question-log-buffer item)))
+                                          (buffer-name
+                                           (ekg-agent-pending-question-log-buffer item))
+                                        "ekg-agent")))
+                           (cons (format "#%d [%s]: %s"
+                                         (ekg-agent-pending-question-id item)
+                                         bname
+                                         (truncate-string-to-width
+                                          (replace-regexp-in-string
+                                           "[\r\n]+" " "
+                                           (ekg-agent-pending-question-question item))
+                                          70 nil nil "…"))
+                                 item)))
+                       ekg-agent--pending-questions))
+                     (picked (completing-read "Answer agent question: " choices nil t)))
+                (cdr (assoc picked choices))))))
+         (answer (read-string
+                  (format "Question from ekg-agent: %s\nResponse: "
+                          (ekg-agent-pending-question-question q)))))
+    (if (not (memq q ekg-agent--pending-questions))
+        (message "That agent question was already cancelled or expired.")
+      (setq ekg-agent--pending-questions
+            (delq q ekg-agent--pending-questions))
+      (let ((log-buf (ekg-agent-pending-question-log-buffer q)))
+        (when (and log-buf (buffer-live-p log-buf))
+          (let ((ekg-agent--current-log-buffer log-buf))
+            (with-current-buffer log-buf
+              (setq ekg-agent--current-activity nil))
+            (ekg-agent--log "User answered: %s" answer))))
+      (force-mode-line-update t)
+      (funcall (ekg-agent-pending-question-callback q) answer))))
 
 (defconst ekg-agent-tool-ask-user
-  (make-llm-tool :function (lambda (question)
-                             (ekg-agent--with-error-as-text
-                               (read-string (format "Question from ekg-agent: %s\nResponse: " question))))
+  (make-llm-tool :function #'ekg-agent--ask-user
                  :name "ask_user"
-                 :description "Ask the user a question and get their response."
-                 :args '((:name "question" :type string :description "The question to ask the user."))))
+                 :description "Ask the user a question and wait asynchronously for their response."
+                 :args '((:name "question" :type string :description "The question to ask the user."))
+                 :async t))
 
 (defconst ekg-agent-tool-list-tags
   (make-llm-tool :function (lambda (&optional regex-filter)
@@ -814,29 +1152,60 @@ or \"WAIT(w@/!)\"."
                  :description "Indicate that a sub-agent has completed its task and is returning control to the parent agent.  The return value will be passed back to the parent agent as the result of the sub-agent's `run_subagent` call."
                  :args '((:name "result" :type string :description "The result to return to the parent agent."))))
 
-(defun ekg-agent--markdown-mode-no-hooks ()
-  "Enable `markdown-mode' in the current buffer without user hooks."
+(defun ekg-agent--apply-markdown-font-lock ()
+  "Apply `markdown-mode' font-lock rules to the current buffer if available.
+Does not enable `markdown-mode' itself, so `markdown-mode-map' keybindings
+and hooks are never activated."
   (when (featurep 'markdown-mode)
-    (if (fboundp 'delay-mode-hooks)
-        (delay-mode-hooks (markdown-mode))
-      (let ((delay-mode-hooks t))
-        (markdown-mode)))
-    (when (featurep 'flycheck)
-      (flycheck-mode 0))
-    (when (featurep 'flymake)
-      (flymake-mode 0))))
+    (when (fboundp 'markdown-syntax-propertize)
+      (setq-local syntax-propertize-function #'markdown-syntax-propertize))
+    (when (fboundp 'markdown-syntax-propertize-extend-region)
+      (add-hook 'syntax-propertize-extend-region-functions
+                #'markdown-syntax-propertize-extend-region nil t))
+    (when (boundp 'markdown-mode-font-lock-keywords)
+      (setq-local font-lock-defaults
+                  `(markdown-mode-font-lock-keywords
+                    nil nil nil nil
+                    (font-lock-multiline . t)
+                    ,@(when (fboundp 'markdown-syntactic-face)
+                        '((font-lock-syntactic-face-function
+                           . markdown-syntactic-face))))))))
+
+(defun ekg-agent--result-buffer-name ()
+  "Return a result buffer name scoped to the current agent session when active."
+  (let ((log-buf ekg-agent--current-log-buffer))
+    (if (and log-buf (buffer-live-p log-buf))
+        (let ((name (buffer-name log-buf)))
+          (cond
+           ((string-match "\\`\\*ekg agent log: \\(.*\\)\\*\\'" name)
+            (format "*ekg agent result: %s*" (match-string 1 name)))
+           ((string-match "\\`\\*ekg task \\([^:]+\\): \\(.*\\)\\*\\'" name)
+            (format "*ekg agent result (task %s): %s*"
+                    (match-string 1 name) (match-string 2 name)))
+           (t "*ekg agent result*")))
+      "*ekg agent result*")))
 
 (defun ekg-agent--popup-result-in-buffer (result)
-  "Display RESULT in a new buffer and pop up to it."
+  "Display RESULT in a buffer according to `ekg-agent-display-result-behavior'."
   (ekg-agent--with-error-as-text
-    (let ((buf (get-buffer-create "*ekg agent result*")))
+    (let ((buf (get-buffer-create (ekg-agent--result-buffer-name))))
       (with-current-buffer buf
-        (erase-buffer)
-        (insert result)
-        (ekg-agent--markdown-mode-no-hooks)
+        (special-mode)
+        (ekg-agent--apply-markdown-font-lock)
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert result))
         (goto-char (point-min)))
-      (pop-to-buffer buf)
-      (format "Popup displayed in buffer %s" (buffer-name)))))
+      (pcase ekg-agent-display-result-behavior
+        ('pop (pop-to-buffer buf))
+        ('notify
+         (ekg-agent--log "Result ready in buffer %s" (buffer-name buf)))
+        (_
+         (display-buffer
+          buf
+          '((display-buffer-reuse-window display-buffer-pop-up-window)
+            (inhibit-switch-frame . t)))))
+      (format "Result displayed in buffer %s" (buffer-name buf)))))
 
 (defconst ekg-agent-tool-popup-result
   (make-llm-tool :function #'ekg-agent--popup-result-in-buffer
@@ -869,25 +1238,27 @@ Use SENTINEL for process status changes and return the process."
                             (insert text))
                           (when follow (goto-char (point-max))))))))
                 :sentinel sentinel)))
-    (push proc ekg-agent--tool-processes)
-    (condition-case err
-        (progn
-          (when (eq ekg-agent-code-command-prompt-method 'stdin)
-            (process-send-string proc prompt))
-          (process-send-eof proc)
-          proc)
-      (error
-       ;; No handle reaches the caller if prompt delivery fails.  Stop the
-       ;; child here and let the caller report the startup error once.
-       (set-process-sentinel proc #'ignore)
-       (when (process-live-p proc) (delete-process proc))
-       (setq ekg-agent--tool-processes (delq proc ekg-agent--tool-processes))
-       (signal (car err) (cdr err))))))
+    (let ((owner (ekg-agent--tool-process-owner)))
+      (ekg-agent--register-tool-process proc owner)
+      (condition-case err
+          (progn
+            (when (eq ekg-agent-code-command-prompt-method 'stdin)
+              (process-send-string proc prompt))
+            (process-send-eof proc)
+            proc)
+        (error
+         ;; No handle reaches the caller if prompt delivery fails.  Stop the
+         ;; child here and let the caller report the startup error once.
+         (set-process-sentinel proc #'ignore)
+         (when (process-live-p proc) (delete-process proc))
+         (ekg-agent--unregister-tool-process proc owner)
+         (signal (car err) (cdr err)))))))
 
 (defun ekg-agent--run-code (callback prompt)
   "Run the configured `ekg-agent-code-command' asynchronously with PROMPT.
 CALLBACK is called with the result string when the process finishes."
   (let ((output-buf (generate-new-buffer " *ekg-agent-code*" t))
+        (owner (ekg-agent--tool-process-owner))
         (completed nil))
     (condition-case err
         (ekg-agent--start-code-process
@@ -896,6 +1267,7 @@ CALLBACK is called with the result string when the process finishes."
            (when (and (not completed)
                       (memq (process-status process) '(exit signal)))
              (setq completed t)
+             (ekg-agent--unregister-tool-process process owner)
              (let* ((exit-code (process-exit-status process))
                     (output (with-current-buffer (process-buffer process)
                               (buffer-string))))
@@ -930,18 +1302,23 @@ CALLBACK is called with the result string when the process finishes."
                                                       (format "%S" result)
                                                     (buffer-substring-no-properties
                                                      (point-min) (point-max))))))))
+                                        (owner (ekg-agent--tool-process-owner))
                                         (f (futur-process-call
                                             (expand-file-name invocation-name
                                                               invocation-directory)
                                             nil output-buf nil
                                             "--batch" "--eval" eval-expr)))
-                                   (push f ekg-agent--tool-processes)
+                                   (ekg-agent--register-tool-process f owner)
                                    (futur-bind
                                     f
                                     (lambda (exit-code)
-                                      (let ((output (with-current-buffer output-buf
-                                                      (buffer-string))))
-                                        (kill-buffer output-buf)
+                                      (ekg-agent--unregister-tool-process f owner)
+                                      (let ((output (if (buffer-live-p output-buf)
+                                                        (with-current-buffer output-buf
+                                                          (buffer-string))
+                                                      "")))
+                                        (when (buffer-live-p output-buf)
+                                          (kill-buffer output-buf))
                                         (run-at-time
                                          0 nil
                                          (lambda ()
@@ -952,6 +1329,7 @@ CALLBACK is called with the result string when the process finishes."
                                                               exit-code output)))))
                                         nil))
                                     (lambda (err)
+                                      (ekg-agent--unregister-tool-process f owner)
                                       (when (buffer-live-p output-buf)
                                         (kill-buffer output-buf))
                                       (run-at-time
@@ -980,38 +1358,95 @@ CALLBACK is called with the result string when the process finishes."
 EXTRA-TOOLS is a list of additional tools beyond
 `ekg-agent-base-tools' and `ekg-agent-extra-tools' to include."
   (seq-uniq
-   (seq-remove
-    (lambda (tool)
-      (and (string= (llm-tool-name tool) "search_notes")
-           (not ekg-embedding-provider)))
-    (append ekg-agent-base-tools
-            ekg-agent-extra-tools
-            extra-tools))
+   (append ekg-agent-base-tools
+           ekg-agent-extra-tools
+           extra-tools)
    (lambda (a b) (string-equal (llm-tool-name a) (llm-tool-name b)))))
+
+(defun ekg-agent--subagent-tools (parent-session child-depth)
+  "Return tool list for a subagent spawned by PARENT-SESSION at CHILD-DEPTH.
+Inherits parent restrictions (such as omitting `ask_user') and strips
+`run_subagent' once `ekg-agent-max-subagent-depth' is reached."
+  (let* ((parent-prompt (and parent-session
+                             (buffer-live-p parent-session)
+                             (buffer-local-value 'ekg-agent--prompt
+                                                 parent-session)))
+         (parent-tool-names (when parent-prompt
+                              (mapcar #'llm-tool-name
+                                      (llm-chat-prompt-tools parent-prompt))))
+         (allow-ask-user (or (null parent-tool-names)
+                             (member "ask_user" parent-tool-names)))
+         (allow-subagent (and (integerp ekg-agent-max-subagent-depth)
+                              (< child-depth ekg-agent-max-subagent-depth))))
+    (seq-remove
+     (lambda (tool)
+       (let ((name (llm-tool-name tool)))
+         (or (member name '("end" "display_result_in_popup"))
+             (and (not allow-ask-user) (string= name "ask_user"))
+             (and (not allow-subagent) (string= name "run_subagent")))))
+     (ekg-agent--tools (list ekg-agent-tool-subagent-end)))))
+
+(defun ekg-agent--run-subagent (callback instructions)
+  "Run a subagent with INSTRUCTIONS and invoke CALLBACK with its result."
+  (let* ((parent-session (ekg-agent--tool-process-owner))
+         (parent-log (or ekg-agent--current-log-buffer
+                         (ekg-agent--log-target-buffer parent-session)))
+         (parent-depth (if (and parent-session (buffer-live-p parent-session))
+                           (or (buffer-local-value 'ekg-agent--subagent-depth
+                                                   parent-session)
+                               0)
+                         0))
+         (child-depth (1+ parent-depth))
+         (parent-provider (and parent-session
+                               (buffer-live-p parent-session)
+                               (buffer-local-value 'ekg-agent--session-provider
+                                                   parent-session))))
+    (if (and (integerp ekg-agent-max-subagent-depth)
+             (> child-depth ekg-agent-max-subagent-depth))
+        (funcall callback
+                 (format "Error: Maximum subagent nesting depth (%d) reached"
+                         ekg-agent-max-subagent-depth))
+      (ekg-agent--log "Sub-agent started (depth %d): %s"
+                      child-depth
+                      (truncate-string-to-width instructions 80))
+      (let* ((child-state-buf (generate-new-buffer " *ekg agent subagent*"))
+             (prompt (llm-make-chat-prompt
+                      instructions
+                      :context (concat
+                                (ekg-agent-instructions-intro)
+                                "\n\nYou are a sub-agent working on a specific task. "
+                                "Complete the given task using the tools available to you. "
+                                "When you are done, call the subagent_end tool.\n\n"
+                                (format "The current date and time is %s."
+                                        (format-time-string "%F %R")))
+                      :tools (ekg-agent--subagent-tools parent-session child-depth)
+                      :tool-options (make-llm-tool-options :tool-choice 'auto))))
+        (with-current-buffer child-state-buf
+          (setq ekg-agent--subagent-depth child-depth))
+        (ekg-agent--register-tool-process child-state-buf parent-session)
+        (ekg-agent--iterate
+         prompt 0
+         :status-callback
+         (lambda (status)
+           (ekg-agent--unregister-tool-process child-state-buf parent-session)
+           (when (buffer-live-p child-state-buf)
+             (kill-buffer child-state-buf))
+           (if (or (eq status 'error)
+                   (member status '("stopped by timeout"
+                                    "force cancelled"
+                                    "stopped by user")))
+               (funcall callback
+                        (format "Error: Subagent failed (%s)" status))
+             (funcall callback (format "Subagent result: %s" status))))
+         :end-tools '("subagent_end")
+         :deadline (ekg-agent--timeout-deadline)
+         :provider parent-provider
+         :log-buffer parent-log
+         :state-buffer child-state-buf)))))
 
 (defconst ekg-agent-tool-subagent
   (make-llm-tool
-   :function (lambda (callback instructions)
-               (ekg-agent--log "Sub-agent started: %s"
-                               (truncate-string-to-width instructions 80))
-               (let ((prompt (llm-make-chat-prompt
-                              instructions
-                              :context (concat
-                                        (ekg-agent-instructions-intro)
-                                        "\n\nYou are a sub-agent working on a specific task. "
-                                        "Complete the given task using the tools available to you. "
-                                        "When you are done, call the subagent_end tool.\n\n"
-                                        (format "The current date and time is %s."
-                                                (format-time-string "%F %R")))
-                              :tools (ekg-agent--tools (list ekg-agent-tool-subagent-end))
-                              :tool-options (make-llm-tool-options :tool-choice 'auto))))
-                 (ekg-agent--iterate
-                  prompt 0
-                  :status-callback
-                  (lambda (status)
-                    (funcall callback (format "Subagent result: %s" status)))
-                  :end-tools '("subagent_end")
-                  :deadline (ekg-agent--timeout-deadline))))
+   :function #'ekg-agent--run-subagent
    :name "run_subagent"
    :description "Run a sub-agent with the given instructions and return its result."
    :args '((:name "instructions" :type string :description "Detailed instructions for the sub-agent to follow."))
@@ -1037,37 +1472,50 @@ EXTRA-TOOLS is a list of additional tools beyond
       (set-window-dedicated-p win t)
       win)))
 
+(defun ekg-agent--log-append (buf insert-fn)
+  "Append to BUF using INSERT-FN without yanking scrolled windows.
+Only windows whose point was already at `point-max' follow the new end."
+  (when (and buf (buffer-live-p buf))
+    (with-current-buffer buf
+      (let* ((old-max (point-max))
+             (at-end (= (point) old-max))
+             (follow-wins (seq-filter
+                           (lambda (win) (= (window-point win) old-max))
+                           (get-buffer-window-list buf nil t)))
+             (inhibit-read-only t)
+             result)
+        (save-excursion
+          (goto-char (point-max))
+          (setq result (funcall insert-fn)))
+        (when at-end
+          (goto-char (point-max)))
+        (dolist (win follow-wins)
+          (set-window-point win (point-max)))
+        result))))
+
 (defun ekg-agent--log-raw (line)
   "Append LINE to the agent log buffer without a timestamp.
 `ekg-agent--current-log-buffer' must be bound to the log buffer."
-  (when-let* ((buf ekg-agent--current-log-buffer))
-    (when (buffer-live-p buf)
-      (with-current-buffer buf
-        (let ((inhibit-read-only t))
-          (goto-char (point-max))
-          (insert line "\n"))
-        (let ((win (get-buffer-window buf t)))
-          (when win
-            (set-window-point win (point-max))))))))
+  (ekg-agent--log-append
+   ekg-agent--current-log-buffer
+   (lambda ()
+     (insert line "\n"))))
 
 (defun ekg-agent--log (format-string &rest args)
   "Append a log line built from FORMAT-STRING and ARGS to the agent log buffer.
 `ekg-agent--current-log-buffer' must be bound to the log buffer."
-  (when-let* ((buf ekg-agent--current-log-buffer))
-    (when (buffer-live-p buf)
-      (with-current-buffer buf
-        (let ((inhibit-read-only t))
-          (goto-char (point-max))
-          (insert (format-time-string "%F %T "))
-          (insert (apply #'format format-string args))
-          (insert "\n"))
-        (let ((win (get-buffer-window buf t)))
-          (when win
-            (set-window-point win (point-max))))))))
+  (ekg-agent--log-append
+   ekg-agent--current-log-buffer
+   (lambda ()
+     (insert (format-time-string "%F %T "))
+     (insert (apply #'format format-string args))
+     (insert "\n"))))
 
-(defun ekg-agent--log-session-start (label &optional detail)
-  "Start a new session in the agent log with LABEL and optional DETAIL."
-  (ekg-agent--ensure-log-window)
+(defun ekg-agent--log-session-start (label &optional detail no-display)
+  "Start a new session in the agent log with LABEL and optional DETAIL.
+When NO-DISPLAY is non-nil, do not open or modify the log side window."
+  (unless no-display
+    (ekg-agent--ensure-log-window))
   (ekg-agent--log-raw (make-string 72 ?-))
   (ekg-agent--log "`%s`%s" label (if detail (format ": %s" detail) "")))
 
@@ -1082,22 +1530,20 @@ Returns a marker at the status text position, used by
   (when (and log-buf (buffer-live-p log-buf))
     (with-current-buffer log-buf
       (setq ekg-agent--current-activity (format "Running: %s" tool-name))
-      (force-mode-line-update)
-      (let ((inhibit-read-only t)
-            (marker (make-marker)))
-        (goto-char (point-max))
-        (insert (propertize (format-time-string "%F %T")
-                            'face 'ekg-agent-log-timestamp))
-        (insert " ")
-        (set-marker marker (point))
-        (insert (propertize "STARTED" 'face 'ekg-agent-log-started))
-        (insert " ")
-        (insert (propertize tool-name 'face 'ekg-agent-log-tool-name))
-        (insert "\n")
-        (let ((win (get-buffer-window log-buf t)))
-          (when win
-            (set-window-point win (point-max))))
-        marker))))
+      (force-mode-line-update))
+    (ekg-agent--log-append
+     log-buf
+     (lambda ()
+       (let ((marker (make-marker)))
+         (insert (propertize (format-time-string "%F %T")
+                             'face 'ekg-agent-log-timestamp))
+         (insert " ")
+         (set-marker marker (point))
+         (insert (propertize "STARTED" 'face 'ekg-agent-log-started))
+         (insert " ")
+         (insert (propertize tool-name 'face 'ekg-agent-log-tool-name))
+         (insert "\n")
+         marker)))))
 
 (defun ekg-agent--log-tool-done (log-buf marker)
   "Update the tool log line at MARKER in LOG-BUF to show done.
@@ -1217,7 +1663,8 @@ Tool functions execute in ORIGIN-BUF so that buffer-local state such as
          (lambda (callback &rest args)
            (let ((marker (ekg-agent--log-tool-start log-buf tool-name))
                  (called nil)
-                 (ekg-agent--current-log-buffer log-buf))
+                 (ekg-agent--current-log-buffer log-buf)
+                 (ekg-agent--current-session-buffer session-buf))
              (condition-case err
                  (if-let* ((blocked
                             (ekg-agent--blocked-tool-error
@@ -1427,9 +1874,8 @@ Return non-nil if the agent loop should continue."
             t))))))
 
 (defun ekg-agent--summarize-state (state)
-  "Write STATE to the agent log window."
+  "Write STATE to the agent log buffer."
   (ekg-agent--with-error-as-text
-    (ekg-agent--ensure-log-window)
     (ekg-agent--record-status-update)
     (ekg-agent--log "State: %s" state)
     "ok."))
@@ -1582,9 +2028,12 @@ identifiers."
         (unwind-protect
             (progn
               (with-current-buffer edit-buf
-                (unless existing-buf
-                  (insert-file-contents truepath))
-                (cl-labels
+                (save-excursion
+                  (save-restriction
+                    (widen)
+                    (unless existing-buf
+                      (insert-file-contents truepath))
+                    (cl-labels
                     ((find-boundary
                        (line text role)
                        (goto-char (point-min))
@@ -1641,7 +2090,7 @@ identifiers."
                     (delete-region region-start end-pos)
                     (goto-char region-start)
                     (insert (ekg-agent--adjust-indentation
-                             replacement line-indent)))))
+                             replacement line-indent)))))))
               (unless existing-buf
                 (with-current-buffer edit-buf
                   (write-region (point-min) (point-max)
@@ -1707,8 +2156,19 @@ identifiers, like `ekg-agent--read-file'."
       (let ((buf (find-buffer-visiting truepath)))
         (if buf
             (with-current-buffer buf
-              (erase-buffer)
-              (insert content))
+              (save-excursion
+                (save-restriction
+                  (widen)
+                  (if (fboundp 'replace-buffer-contents)
+                      (let ((tmp (generate-new-buffer " *ekg-agent-write*")))
+                        (unwind-protect
+                            (progn
+                              (with-current-buffer tmp
+                                (insert content))
+                              (replace-buffer-contents tmp))
+                          (kill-buffer tmp)))
+                    (erase-buffer)
+                    (insert content)))))
           (let ((dir (file-name-directory truepath)))
             (unless (file-directory-p dir)
               (make-directory dir t))
@@ -1963,37 +2423,40 @@ identifiers."
       (let ((begin-line (ekg-agent--resolve-buffer-line-id buffer-name begin-id))
             (end-line (ekg-agent--resolve-buffer-line-id buffer-name end-id)))
         (with-current-buffer buf
-          (goto-char (point-min))
-          (forward-line (1- begin-line))
-          (let ((region-start (point))
-                (line-indent (current-indentation)))
-            (unless (search-forward begin-text (line-end-position) t)
-              (error "Begin text not found on line %d. Current line: %S"
-                     begin-line
-                     (buffer-substring-no-properties
-                      (line-beginning-position)
-                      (line-end-position))))
-            (setq region-start (match-beginning 0))
-            ;; Expand to include leading whitespace so the replacement
-            ;; controls the full indentation.
-            (let ((line-start (line-beginning-position)))
-              (when (string-match-p
-                     "\\`[ \t]*\\'"
-                     (buffer-substring-no-properties line-start region-start))
-                (setq region-start line-start)))
-            (goto-char (point-min))
-            (forward-line (1- end-line))
-            (unless (search-forward end-text (line-end-position) t)
-              (error "End text not found on line %d. Current line: %S"
-                     end-line
-                     (buffer-substring-no-properties
-                      (line-beginning-position)
-                      (line-end-position))))
-            (let ((region-end (match-end 0)))
-              (delete-region region-start region-end)
-              (goto-char region-start)
-              (insert (ekg-agent--adjust-indentation
-                       replacement line-indent)))))
+          (save-excursion
+            (save-restriction
+              (widen)
+              (goto-char (point-min))
+              (forward-line (1- begin-line))
+              (let ((region-start (point))
+                    (line-indent (current-indentation)))
+                (unless (search-forward begin-text (line-end-position) t)
+                  (error "Begin text not found on line %d. Current line: %S"
+                         begin-line
+                         (buffer-substring-no-properties
+                          (line-beginning-position)
+                          (line-end-position))))
+                (setq region-start (match-beginning 0))
+                ;; Expand to include leading whitespace so the replacement
+                ;; controls the full indentation.
+                (let ((line-start (line-beginning-position)))
+                  (when (string-match-p
+                         "\\`[ \t]*\\'"
+                         (buffer-substring-no-properties line-start region-start))
+                    (setq region-start line-start)))
+                (goto-char (point-min))
+                (forward-line (1- end-line))
+                (unless (search-forward end-text (line-end-position) t)
+                  (error "End text not found on line %d. Current line: %S"
+                         end-line
+                         (buffer-substring-no-properties
+                          (line-beginning-position)
+                          (line-end-position))))
+                (let ((region-end (match-end 0)))
+                  (delete-region region-start region-end)
+                  (goto-char region-start)
+                  (insert (ekg-agent--adjust-indentation
+                           replacement line-indent)))))))
         (ekg-agent--read-buffer buffer-name
                                 (number-to-string (max 1 (- begin-line 2)))
                                 (number-to-string (+ end-line 5))
@@ -2056,19 +2519,22 @@ the buffer."
             (cmd (if (stringp command) (intern command) command)))
         (unless (commandp cmd)
           (error "Not an interactive command: %s" command))
-        (with-current-buffer buf
-          (goto-char (min (point-max) (max (point-min) pos)))
-          (let ((inhibit-interaction t))
-            (if (eq cmd 'eval-buffer)
-                (eval-buffer)
-              (call-interactively cmd)))
-          ;; Return context: ~10 lines around the post-command point,
-          ;; since the command may have moved point.
-          (let ((current-line (line-number-at-pos (point))))
-            (ekg-agent--read-buffer buffer-name
-                                    (number-to-string (max 1 (- current-line 5)))
-                                    (number-to-string (+ current-line 5))
-                                    "line_number")))))))
+        (let ((current-line
+               (save-window-excursion
+                 (with-current-buffer buf
+                   (save-excursion
+                     (goto-char (min (point-max) (max (point-min) pos)))
+                     (let ((inhibit-interaction t))
+                       (if (eq cmd 'eval-buffer)
+                           (eval-buffer)
+                         (call-interactively cmd)))
+                     ;; Record post-command line before `save-excursion'
+                     ;; restores the user's point.
+                     (line-number-at-pos (point)))))))
+          (ekg-agent--read-buffer buffer-name
+                                  (number-to-string (max 1 (- current-line 5)))
+                                  (number-to-string (+ current-line 5))
+                                  "line_number"))))))
 
 (defconst ekg-agent-tool-run-interactive-command
   (make-llm-tool
@@ -2089,6 +2555,7 @@ DIRECTORY, if given, is used as `default-directory' for the process."
                                     (file-truename directory)
                                   default-directory))
              (log-buf ekg-agent--current-log-buffer)
+             (owner (ekg-agent--tool-process-owner))
              (output-buf (generate-new-buffer " *ekg-agent-cmd*" t))
              (called nil)
              proc
@@ -2097,6 +2564,8 @@ DIRECTORY, if given, is used as `default-directory' for the process."
             ((finish (result)
                (unless called
                  (setq called t)
+                 (when proc
+                   (ekg-agent--unregister-tool-process proc owner))
                  (when timeout-timer
                    (cancel-timer timeout-timer)
                    (setq timeout-timer nil))
@@ -2125,7 +2594,7 @@ DIRECTORY, if given, is used as `default-directory' for the process."
                                 (format "Exit code: %d\n%s"
                                         (process-exit-status process)
                                         (current-output)))))))
-          (push proc ekg-agent--tool-processes)
+          (ekg-agent--register-tool-process proc owner)
           (when (and (numberp ekg-agent-run-command-timeout-seconds)
                      (> ekg-agent-run-command-timeout-seconds 0))
             (setq timeout-timer
@@ -2192,40 +2661,47 @@ supported."
   (if (not (string-match-p "\\`https?://" url))
       (funcall callback "Error: Only http and https URLs are supported.")
     (condition-case err
-        (let ((buf (url-retrieve
-                    url
-                    (lambda (status)
-                      (let ((url-buf (current-buffer)))
-                        ;; Build the result string inside condition-case,
-                        ;; then call the callback OUTSIDE it.  This prevents
-                        ;; errors from within the callback chain (e.g.
-                        ;; json-serialize in a subsequent LLM request) from
-                        ;; being caught here and re-triggering the callback.
-                        (let ((result
-                               (condition-case err
-                                   (if-let* ((err-val (plist-get status :error)))
-                                       (format "Error fetching URL: %S"
-                                               err-val)
-                                     (goto-char (point-min))
-                                     (let ((header-end
-                                            (or (search-forward "\n\n" nil t)
-                                                (point-min))))
-                                       (let* ((html (buffer-substring-no-properties
-                                                     header-end (point-max)))
-                                              (text (ekg-agent--web-render-html
-                                                     html url)))
-                                         (if (string-empty-p text)
-                                             "Page loaded but no readable text content found."
-                                           (format "Content from %s:\n\n%s"
-                                                   url text)))))
-                                 (error
-                                  (format "Error rendering page: %s"
-                                          (error-message-string err))))))
-                          (kill-buffer url-buf)
-                          (funcall callback result))))
-                    nil t)))
-          (when-let* ((proc (get-buffer-process buf)))
-            (push proc ekg-agent--tool-processes)))
+        (let* ((owner (ekg-agent--tool-process-owner))
+               proc done
+               (buf (url-retrieve
+                     url
+                     (lambda (status)
+                       (setq done t)
+                       (when proc
+                         (ekg-agent--unregister-tool-process proc owner))
+                       (let ((url-buf (current-buffer)))
+                         ;; Build the result string inside condition-case,
+                         ;; then call the callback OUTSIDE it.  This prevents
+                         ;; errors from within the callback chain (e.g.
+                         ;; json-serialize in a subsequent LLM request) from
+                         ;; being caught here and re-triggering the callback.
+                         (let ((result
+                                (condition-case err
+                                    (if-let* ((err-val (plist-get status :error)))
+                                        (format "Error fetching URL: %S"
+                                                err-val)
+                                      (goto-char (point-min))
+                                      (let ((header-end
+                                             (or (search-forward "\n\n" nil t)
+                                                 (point-min))))
+                                        (let* ((html (buffer-substring-no-properties
+                                                      header-end (point-max)))
+                                               (text (ekg-agent--web-render-html
+                                                      html url)))
+                                          (if (string-empty-p text)
+                                              "Page loaded but no readable text content found."
+                                            (format "Content from %s:\n\n%s"
+                                                    url text)))))
+                                  (error
+                                   (format "Error rendering page: %s"
+                                           (error-message-string err))))))
+                           (kill-buffer url-buf)
+                           (funcall callback result))))
+                     nil t)))
+          (when (and (not done) buf (buffer-live-p buf))
+            (when-let* ((p (get-buffer-process buf)))
+              (setq proc p)
+              (ekg-agent--register-tool-process proc owner))))
       (error (funcall callback (format "Error: %s"
                                        (error-message-string err)))))))
 
@@ -2284,21 +2760,26 @@ reference, and the Common Lisp extensions manual."
     (max 1 (min 20 (or n default)))))
 
 (defun ekg-agent--capture-help-buffer (thunk)
-  "Run THUNK and return the resulting Help buffer text."
-  (let ((help-window-select nil))
-    (save-window-excursion
-      (let ((buf (get-buffer (help-buffer))))
-        (when buf
-          (with-current-buffer buf
-            (let ((inhibit-read-only t))
-              (erase-buffer)))))
-      (funcall thunk)
-      (if-let* ((buf (get-buffer (help-buffer))))
-          (with-current-buffer buf
-            (ekg-agent--limit-reference-text
-             (string-trim
-              (buffer-substring-no-properties (point-min) (point-max)))))
-        "No help buffer was produced."))))
+  "Run THUNK in a private buffer and return its Help text.
+Does not touch the user's `*Help*' buffer or change windows."
+  (let ((priv (generate-new-buffer " *ekg-agent-help*"))
+        (help-window-select nil)
+        (display-buffer-overriding-action
+         '(display-buffer-no-window (allow-no-window . t))))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'help-buffer)
+                     (lambda () (buffer-name priv))))
+            (funcall thunk))
+          (with-current-buffer priv
+            (let ((text (string-trim
+                         (buffer-substring-no-properties
+                          (point-min) (point-max)))))
+              (if (string-empty-p text)
+                  "No help buffer was produced."
+                (ekg-agent--limit-reference-text text)))))
+      (when (buffer-live-p priv)
+        (kill-buffer priv)))))
 
 (defun ekg-agent--emacs-help-symbol (symbol &optional kind)
   "Return Emacs help for SYMBOL.
@@ -2363,11 +2844,32 @@ When SEARCH-DOCS is \"yes\", search documentation text with
                             search-docs))
           (max-results (ekg-agent--reference-count max-results 20)))
       (if (string= search-docs "yes")
-          (let ((text (ekg-agent--capture-help-buffer
-                       (lambda () (apropos-documentation query)))))
-            (if (string-empty-p text)
-                "No apropos documentation matches found."
-              text))
+          (let* ((captured nil)
+                 (display-buffer-overriding-action
+                  '(display-buffer-no-window (allow-no-window . t))))
+            (cl-letf (((symbol-function 'apropos-print)
+                       (lambda (&rest _)
+                         (setq captured (copy-sequence apropos-accumulator)))))
+              (apropos-documentation query))
+            (let* ((sorted (sort captured
+                                 (lambda (a b)
+                                   (> (or (nth 1 a) 0) (or (nth 1 b) 0)))))
+                   (limited (seq-take sorted (min max-results (length sorted))))
+                   (entries
+                    (mapcar
+                     (lambda (entry)
+                       (let* ((sym (nth 0 entry))
+                              (fn-doc (and (stringp (nth 2 entry))
+                                           (substring-no-properties (nth 2 entry))))
+                              (var-doc (and (stringp (nth 3 entry))
+                                            (substring-no-properties (nth 3 entry))))
+                              (doc (or fn-doc var-doc "")))
+                         (format "%s\n%s" sym (string-trim doc))))
+                     limited)))
+              (if entries
+                  (ekg-agent--limit-reference-text
+                   (mapconcat #'identity entries "\n\n---\n\n"))
+                "No apropos documentation matches found.")))
         (let* ((symbols (apropos-internal query))
                (limited (seq-take symbols (min max-results
                                                (length symbols)))))
@@ -2412,12 +2914,20 @@ When SEARCH-DOCS is \"yes\", search documentation text with
      (t (error "Must provide either node or manual")))))
 
 (defun ekg-agent--emacs-info-node (node &optional manual)
-  "Return Info NODE text, optionally resolving NODE in MANUAL."
+  "Return Info NODE text, optionally resolving NODE in MANUAL.
+Uses a private buffer so the user's `*info*' buffer and windows are untouched."
   (ekg-agent--with-error-as-text
     (info-initialize)
-    (save-window-excursion
-      (Info-goto-node (ekg-agent--emacs-info-node-target node manual))
-      (ekg-agent--info-node-text))))
+    (let ((priv (generate-new-buffer " *ekg-agent-info*"))
+          (display-buffer-overriding-action
+           '(display-buffer-no-window (allow-no-window . t))))
+      (unwind-protect
+          (with-current-buffer priv
+            (Info-mode)
+            (Info-goto-node (ekg-agent--emacs-info-node-target node manual))
+            (ekg-agent--info-node-text))
+        (when (buffer-live-p priv)
+          (kill-buffer priv))))))
 
 (defconst ekg-agent-tool-emacs-info-node
   (make-llm-tool
@@ -2446,26 +2956,34 @@ MATCHED-REGEXP is the regexp that produced the match."
              (buffer-substring-no-properties start end)))))
 
 (defun ekg-agent--emacs-info-search-one (regexp manual max-results)
-  "Search MANUAL for REGEXP and return up to MAX-RESULTS snippets."
-  (let (results seen done)
-    (condition-case nil
-        (save-window-excursion
-          (Info-goto-node (format "(%s)Top" manual))
-          (goto-char (point-min))
-          (while (and (not done) (< (length results) max-results))
-            (if (Info-search regexp nil t)
-                (let ((key (format "%s:%s:%d"
-                                   (ekg-agent--info-manual-name)
-                                   Info-current-node
-                                   (point))))
-                  (unless (member key seen)
-                    (push key seen)
-                    (push (ekg-agent--info-snippet regexp) results))
-                  (if (< (point) (point-max))
-                      (forward-char 1)
-                    (setq done t)))
-              (setq done t))))
-      (error nil))
+  "Search MANUAL for REGEXP and return up to MAX-RESULTS snippets.
+Uses a private buffer so the user's `*info*' buffer and windows are untouched."
+  (let ((priv (generate-new-buffer " *ekg-agent-info*"))
+        (display-buffer-overriding-action
+         '(display-buffer-no-window (allow-no-window . t)))
+        results seen done)
+    (unwind-protect
+        (condition-case nil
+            (with-current-buffer priv
+              (Info-mode)
+              (Info-goto-node (format "(%s)Top" manual))
+              (goto-char (point-min))
+              (while (and (not done) (< (length results) max-results))
+                (if (Info-search regexp nil t)
+                    (let ((key (format "%s:%s:%d"
+                                       (ekg-agent--info-manual-name)
+                                       Info-current-node
+                                       (point))))
+                      (unless (member key seen)
+                        (push key seen)
+                        (push (ekg-agent--info-snippet regexp) results))
+                      (if (< (point) (point-max))
+                          (forward-char 1)
+                        (setq done t)))
+                  (setq done t))))
+          (error nil))
+      (when (buffer-live-p priv)
+        (kill-buffer priv)))
     (nreverse results)))
 
 (defun ekg-agent--emacs-info-search (query &optional manual max-results)
@@ -3391,28 +3909,30 @@ path.  The command is intended to be run from an agent log buffer."
     path))
 
 (defvar ekg-agent-log-mode-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "C-c C-c") #'ekg-agent-continue)
-    (define-key map (kbd "C-c C-k") #'ekg-agent-cancel)
-    (define-key map (kbd "C-c C-q") #'ekg-agent-force-cancel)
-    (define-key map (kbd "C-c C-d") #'ekg-agent-export-debug-json)
-    (define-key map (kbd "C-c C-o") #'ekg-agent-org-execution-show-task)
-    map)
+  (make-sparse-keymap)
   "Keymap for `ekg-agent-log-mode'.")
 
-(define-minor-mode ekg-agent-log-mode
-  "Minor mode for ekg agent log buffers.
-Provides commands to continue or cancel agent work.
+(define-key ekg-agent-log-mode-map (kbd "C-c C-a") #'ekg-agent-answer-question)
+(define-key ekg-agent-log-mode-map (kbd "C-c C-c") #'ekg-agent-continue)
+(define-key ekg-agent-log-mode-map (kbd "C-c C-k") #'ekg-agent-cancel)
+(define-key ekg-agent-log-mode-map (kbd "C-c C-q") #'ekg-agent-force-cancel)
+(define-key ekg-agent-log-mode-map (kbd "C-c C-d") #'ekg-agent-export-debug-json)
+(define-key ekg-agent-log-mode-map (kbd "C-c C-o") #'ekg-agent-org-execution-show-task)
+
+(define-derived-mode ekg-agent-log-mode special-mode "Agent"
+  "Major mode for ekg agent log buffers.
+Provides commands to answer questions, continue, or cancel agent work.
 
 \\{ekg-agent-log-mode-map}"
-  :lighter (:eval (if ekg-agent--running-p " Agent:run" " Agent:idle"))
-  :keymap ekg-agent-log-mode-map)
+  (setq mode-name '(:eval (if ekg-agent--running-p "Agent:run" "Agent:idle")))
+  (ekg-agent--apply-markdown-font-lock))
 
 (defun ekg-agent--set-stopped (log-buf)
   "Mark the agent as no longer running in LOG-BUF.
 Return non-nil if the agent was actually running and is now stopped.
 This acts as a once-only guard to ensure status callbacks fire exactly once."
   (when (and log-buf (buffer-live-p log-buf))
+    (ekg-agent--cancel-pending-questions log-buf)
     (with-current-buffer log-buf
       (when ekg-agent--running-p
         (setq ekg-agent--running-p nil)
@@ -3422,7 +3942,8 @@ This acts as a once-only guard to ensure status callbacks fire exactly once."
         t))))
 
 (defun ekg-agent--cancel-current-work ()
-  "Cancel the current LLM request and any active tool subprocesses."
+  "Cancel the current LLM request, pending questions, and active tool work."
+  (ekg-agent--cancel-pending-questions (current-buffer))
   (when ekg-agent--current-request
     (ignore-errors (llm-cancel-request ekg-agent--current-request))
     (setq ekg-agent--current-request nil))
@@ -3430,9 +3951,6 @@ This acts as a once-only guard to ensure status callbacks fire exactly once."
     (cond
      ((futur-p item)
       (ignore-errors (futur-abort item "cancelled")))
-     ((processp item)
-      (when (process-live-p item)
-        (ignore-errors (delete-process item))))
      ((bufferp item)
       (when (buffer-live-p item)
         (with-current-buffer item
@@ -3440,7 +3958,12 @@ This acts as a once-only guard to ensure status callbacks fire exactly once."
           (ekg-agent--cancel-current-work)
           (when (ekg-agent--set-stopped item)
             (when ekg-agent--status-callback
-              (funcall ekg-agent--status-callback "stopped by user"))))))))
+              (funcall ekg-agent--status-callback "stopped by user"))))))
+     ((processp item)
+      (when (process-live-p item)
+        (ignore-errors (delete-process item))))
+     (item
+      (ignore-errors (llm-cancel-request item)))))
   (setq ekg-agent--tool-processes nil))
 
 (defun ekg-agent--make-deadline-timer (log-buf deadline status-callback)
@@ -3581,20 +4104,25 @@ session.  At iteration 0 the log buffer is created and
              ;; this session's display buffer for its first request and logs.
              (ekg-agent--current-log-buffer display-buf))
         (with-current-buffer buf
+          (let ((saved-subagent-depth ekg-agent--subagent-depth))
+            (unless shared-p
+              (let ((inhibit-read-only t))
+                (erase-buffer)))
+            ;; Set up major mode first since it calls
+            ;; `kill-all-local-variables'.
+            (ekg-agent-log-mode)
+            (setq default-directory directory)
+            (setq ekg-agent--subagent-depth saved-subagent-depth)
+            (setq ekg-agent-task-id task-id
+                  ekg-agent--execution-db ekg-db
+                  ekg-agent--execution-start (float-time)
+                  ekg-agent--display-log-buffer (and shared-p display-buf))
+            (add-hook 'kill-buffer-hook #'ekg-agent--on-session-buffer-kill nil t)
+            (let ((ekg-agent--current-log-buffer display-buf))
+              (ekg-agent--log-session-start (buffer-name display-buf) nil shared-p)))
           (unless shared-p
-            (erase-buffer))
-          ;; Set up major mode first since it calls
-          ;; `kill-all-local-variables'.
-          (ekg-agent--markdown-mode-no-hooks)
-          (setq default-directory directory)
-          (setq ekg-agent-task-id task-id
-                ekg-agent--execution-db ekg-db
-                ekg-agent--execution-start (float-time)
-                ekg-agent--display-log-buffer (and shared-p display-buf))
-          (let ((ekg-agent--current-log-buffer display-buf))
-            (ekg-agent--log-session-start (buffer-name display-buf)))
-          (unless shared-p
-            (insert (format "Agent session for: %s\n\n" id)))
+            (let ((inhibit-read-only t))
+              (insert (format "Agent session for: %s\n\n" id))))
           (setq ekg-agent--prompt prompt)
           (setq ekg-agent--end-tools end-tools)
           (setq ekg-agent--session-provider provider)
@@ -3609,7 +4137,6 @@ session.  At iteration 0 the log buffer is created and
           (setq ekg-agent--origin-buffer origin-buf)
           (setq ekg-agent--last-status-update-time (float-time))
           (setq ekg-agent--last-status-reminder-time nil)
-          (ekg-agent-log-mode 1)
           (setq header-line-format
                 '(:eval (ekg-agent--format-header-line)))
           (ekg-agent--wrap-prompt-tools prompt display-buf origin-buf buf)
@@ -3644,7 +4171,9 @@ session.  At iteration 0 the log buffer is created and
         (ekg-agent--log "Timeout reached; requesting final state note.")
         (ekg-agent--prompt-append-user-message
          prompt (ekg-agent--timeout-warning-message))
-        (setq timeout-final t))
+        (setq timeout-final t
+              deadline (+ (float-time)
+                          (max 1 (or ekg-agent-timeout-grace-seconds 60)))))
       (ekg-agent--maybe-remind-status-update prompt)
       (when (and (integerp ekg-agent-llm-max-tokens)
                  (> ekg-agent-llm-max-tokens 0)
@@ -3766,7 +4295,9 @@ Use \\[ekg-agent-continue] to resume."
     (user-error "No agent is currently running"))
   (setq ekg-agent--cancelled-p t)
   (let ((ekg-agent--current-log-buffer (current-buffer)))
-    (ekg-agent--log "Cancellation requested; will stop after current tool call")))
+    (ekg-agent--log "Cancellation requested; will stop after current tool call"))
+  (ekg-agent--cancel-pending-questions
+   (current-buffer) "Error: Cancelled by user"))
 
 (defun ekg-agent-force-cancel ()
   "Force-cancel the current agent run by killing in-flight requests.

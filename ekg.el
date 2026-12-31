@@ -564,10 +564,12 @@ return the symbol converted to a string (without the colon)."
         (symbol-name decoloned-prop))))
 
 (defun ekg--generate-id ()
-  "Return a unique ID for a note.
-This is not suitable for generating a large number of IDs in a
-small time frame.  About one ID per second is reasonable."
-  (sxhash (cons (time-convert (current-time) 'integer)  (random 100))))
+  "Return a unique integer ID for a note."
+  (let ((id (sxhash (list (current-time) (random most-positive-fixnum)))))
+    (while (and ekg-db
+                (ignore-errors (triples-get-subject ekg-db id)))
+      (setq id (sxhash (list (current-time) (random most-positive-fixnum)))))
+    id))
 
 (defun ekg--plist-without-key (plist key)
   "Return a copy of PLIST with all occurrences of KEY removed."
