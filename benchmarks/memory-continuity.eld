@@ -4,6 +4,8 @@
  (
   (
    :name "continue-without-redoing"
+   :split held-out
+   :tags (memory continuity)
    :description "Seed detailed progress notes from a \"prior session\" showing files 1 and 2 are already done. Give the agent a continuation task. Verify it picks up from file 3 without redoing 1 and 2.
 "
    :setup

@@ -40,6 +40,7 @@
 
 (require 'cl-lib)
 (require 'ert)
+(require 'json)
 (require 'seq)
 (require 'subr-x)
 ;; Disable futur's background thread before loading: on macOS NS port,
@@ -80,6 +81,27 @@ Use this for provider-specific dependencies not auto-detected."
   :type '(repeat directory)
   :group 'ekg-agent-bench)
 
+(defcustom ekg-agent-bench-results-dir
+  (expand-file-name "ekg-agent-bench-runs" temporary-file-directory)
+  "Directory where benchmark runs save debug JSON exports and summary.json.
+When nil, run artifacts are not persisted to disk."
+  :type '(choice (const :tag "Do not persist artifacts" nil)
+                 (directory :tag "Results directory"))
+  :group 'ekg-agent-bench)
+
+(defcustom ekg-agent-bench-concurrency 1
+  "Maximum number of benchmark tasks to run concurrently in async mode.
+Each concurrent task uses its own isolated Emacs daemon and temp database."
+  :type 'integer
+  :group 'ekg-agent-bench)
+
+(defcustom ekg-agent-bench-max-stall-ms 500
+  "Main-thread event-loop stall threshold in milliseconds.
+Benchmark tasks whose Emacs heartbeat timer lags by more than this
+threshold are flagged with a non-interference stall warning."
+  :type 'number
+  :group 'ekg-agent-bench)
+
 (defun ekg-agent-bench--emacs-executable ()
   "Return the path to the Emacs binary that should run the subprocess.
 Uses the same binary as the current Emacs process to avoid version
@@ -92,18 +114,22 @@ mismatches between the host and the daemon."
   "A single benchmark task."
   name description setup trigger
   verify-task verify-skill verify-memory
-  max-iterations timeout max-status-update-gap)
+  max-iterations timeout max-status-update-gap
+  split tags check-non-interference)
 
 (cl-defstruct ekg-agent-bench-group
   "A group of benchmark tasks with shared setup."
-  name setup tasks)
+  name setup tasks split tags)
 
 (cl-defstruct ekg-agent-bench-result
   "Result of running a single benchmark task."
-  name
+  name split
   task-passed skill-passed memory-passed
   iterations tools-used wall-time
   status-update-count max-status-update-gap status-update-gap-target
+  input-tokens output-tokens turn-count llm-latency
+  peak-prompt-chars context-mutations tool-error-count
+  max-stall-ms interference-issues debug-json-file
   status error-message
   agent-log)
 
@@ -116,6 +142,8 @@ mismatches between the host and the daemon."
                    (goto-char (point-min))
                    (read (current-buffer))))
          (group-name (plist-get parsed :group))
+         (group-split (or (plist-get parsed :split) 'held-in))
+         (group-tags (plist-get parsed :tags))
          (setup (plist-get parsed :setup))
          (tasks (plist-get parsed :tasks)))
     (unless group-name
@@ -124,6 +152,8 @@ mismatches between the host and the daemon."
       (error "Benchmark ELD missing required ':tasks' key in %s" file))
     (make-ekg-agent-bench-group
      :name group-name
+     :split group-split
+     :tags group-tags
      :setup (if setup (prin1-to-string setup) "")
      :tasks (mapcar
              (lambda (task-plist)
@@ -143,8 +173,26 @@ mismatches between the host and the daemon."
                 :max-iterations (plist-get task-plist :max-iterations)
                 :timeout (plist-get task-plist :timeout)
                 :max-status-update-gap
-                (plist-get task-plist :max-status-update-gap)))
+                (plist-get task-plist :max-status-update-gap)
+                :split (or (plist-get task-plist :split) group-split 'held-in)
+                :tags (or (plist-get task-plist :tags) group-tags)
+                :check-non-interference
+                (plist-get task-plist :check-non-interference)))
              tasks))))
+
+(defun ekg-agent-bench--filter-task-specs (groups &optional split)
+  "Flatten GROUPS into a list of (GROUP-SETUP . TASK) pairs.
+When SPLIT is non-nil (e.g., `held-in' or `held-out'), keep only tasks
+whose split matches SPLIT."
+  (let (specs)
+    (dolist (group groups)
+      (let ((group-setup (ekg-agent-bench-group-setup group)))
+        (dolist (task (ekg-agent-bench-group-tasks group))
+          (when (or (null split)
+                    (eq split 'all)
+                    (eq (or (ekg-agent-bench-task-split task) 'held-in) split))
+            (push (cons group-setup task) specs)))))
+    (nreverse specs)))
 
 (defun ekg-agent-bench--load-directory (directory)
   "Load all benchmark ELD files from DIRECTORY.
@@ -226,6 +274,76 @@ ERROR-FILE is a path where init errors will be written for diagnosis."
             (let ((buf (current-buffer)))
               (unless (get-buffer-window buf t)
                 (set-window-buffer (selected-window) buf))))
+          ;; Lightweight non-interference instrumentation for benchmark runs.
+          (defvar ekg-agent-bench--ni-active nil)
+          (defvar ekg-agent-bench--ni-pop-calls nil)
+          (defvar ekg-agent-bench--ni-read-string-calls 0)
+          (defvar ekg-agent-bench--ni-max-stall-ms 0.0)
+          (defvar ekg-agent-bench--ni-last-tick nil)
+          (defvar ekg-agent-bench--ni-timer nil)
+          (defconst ekg-agent-bench--ni-sentinel "__EKG_BENCH_SENTINEL__")
+          (advice-add 'pop-to-buffer :before
+                      (lambda (buffer-or-name &rest _)
+                        (when ekg-agent-bench--ni-active
+                          (push (if (bufferp buffer-or-name)
+                                    (buffer-name buffer-or-name)
+                                  (format "%s" buffer-or-name))
+                                ekg-agent-bench--ni-pop-calls))))
+          (advice-add 'read-string :before
+                      (lambda (&rest _)
+                        (when ekg-agent-bench--ni-active
+                          (setq ekg-agent-bench--ni-read-string-calls
+                                (1+ ekg-agent-bench--ni-read-string-calls)))))
+          (defun ekg-agent-bench--ni-start ()
+            (dolist (bname '("*Help*" "*Apropos*" "*info*"))
+              (with-current-buffer (get-buffer-create bname)
+                (let ((inhibit-read-only t))
+                  (erase-buffer)
+                  (insert ekg-agent-bench--ni-sentinel))))
+            (setq ekg-agent-bench--ni-pop-calls nil
+                  ekg-agent-bench--ni-read-string-calls 0
+                  ekg-agent-bench--ni-max-stall-ms 0.0
+                  ekg-agent-bench--ni-last-tick (float-time)
+                  ekg-agent-bench--ni-active t)
+            (when (timerp ekg-agent-bench--ni-timer)
+              (cancel-timer ekg-agent-bench--ni-timer))
+            (setq ekg-agent-bench--ni-timer
+                  (run-with-timer
+                   0.05 0.05
+                   (lambda ()
+                     (when ekg-agent-bench--ni-active
+                       (let* ((now (float-time))
+                              (lag-ms (* 1000.0
+                                         (max 0.0
+                                              (- (- now ekg-agent-bench--ni-last-tick)
+                                                 0.05)))))
+                         (when (> lag-ms ekg-agent-bench--ni-max-stall-ms)
+                           (setq ekg-agent-bench--ni-max-stall-ms lag-ms))
+                         (setq ekg-agent-bench--ni-last-tick now))))))
+            nil)
+          (defun ekg-agent-bench--ni-stop ()
+            (setq ekg-agent-bench--ni-active nil)
+            (when (timerp ekg-agent-bench--ni-timer)
+              (cancel-timer ekg-agent-bench--ni-timer)
+              (setq ekg-agent-bench--ni-timer nil))
+            (let (clobbered
+                  (orphan-procs 0))
+              (dolist (bname '("*Help*" "*Apropos*" "*info*"))
+                (let ((b (get-buffer bname)))
+                  (when (or (not b)
+                            (not (equal (with-current-buffer b (buffer-string))
+                                        ekg-agent-bench--ni-sentinel)))
+                    (push bname clobbered))))
+              (dolist (b (buffer-list))
+                (when (string-match-p "\\*ekg agent log:" (buffer-name b))
+                  (let ((procs (buffer-local-value 'ekg-agent--tool-processes b)))
+                    (setq orphan-procs (+ orphan-procs (length procs))))))
+              (list :pop-calls (nreverse ekg-agent-bench--ni-pop-calls)
+                    :read-string-calls ekg-agent-bench--ni-read-string-calls
+                    :clobbered-buffers (nreverse clobbered)
+                    :orphan-processes orphan-procs
+                    :pending-questions (length ekg-agent--pending-questions)
+                    :max-stall-ms (round ekg-agent-bench--ni-max-stall-ms))))
           ;; Configure the LLM provider from the environment.
           (let ((provider-elisp (getenv "LLM_TEST_PROVIDER_ELISP")))
             (when (and provider-elisp (not (string-empty-p provider-elisp)))
@@ -294,13 +412,13 @@ Returns a futur that resolves to the output string."
       (call-process "emacsclient" nil nil nil
                     "--socket-name" socket-file
                     "--eval" "(kill-emacs)"))
-    ;; Give it a moment to exit.
-    (let ((deadline (+ (float-time) 5)))
-      (while (and (process-live-p process)
-                  (< (float-time) deadline))
-        (sit-for 0.1)))
+    ;; Do NOT call `sit-for' here: `stop-emacs' runs inside async futur
+    ;; callbacks, and `sit-for' re-enters pending timers/sentinels on the
+    ;; same Lisp stack, causing `max-lisp-eval-depth' overflows under
+    ;; parallel runs.
     (when (process-live-p process)
-      (kill-process process))
+      (ignore-errors (kill-process process))
+      (ignore-errors (delete-process process)))
     (ignore-errors (delete-directory socket-dir t))
     (ignore-errors (delete-file init-file))))
 
@@ -400,20 +518,27 @@ the daemon fails to start.  Blocks until the daemon is ready.  Use
   "Poll for SOCKET-FILE to appear, returning a futur.
 PROCESS is the daemon process.  DEADLINE is `float-time' cutoff.
 CLEANUP-FN is called with no args on failure to clean up temp files.
-Resolves to t on success; signals error on timeout/failure."
-  (cond
-   ((file-exists-p socket-file) (ekg-agent-bench--resolved t))
-   ((>= (float-time) deadline)
-    (when (process-live-p process) (kill-process process))
-    (funcall cleanup-fn)
-    (futur-failed '(error "Daemon timed out waiting for socket")))
-   ((not (process-live-p process))
-    (funcall cleanup-fn)
-    (futur-failed '(error "Daemon process exited before socket appeared")))
-   (t
-    (futur-let* ((_ <- (futur-timeout 0.2)))
-      (ekg-agent-bench--wait-for-socket-async
-       socket-file process deadline cleanup-fn)))))
+Resolves to t on success; signals error on timeout/failure.
+Uses a flat timer loop so long waits never deepen the Lisp call stack."
+  (let ((fut (futur-new #'ignore)))
+    (cl-labels
+        ((check ()
+           (cond
+            ((file-exists-p socket-file)
+             (futur-deliver-value fut t))
+            ((>= (float-time) deadline)
+             (when (process-live-p process) (kill-process process))
+             (funcall cleanup-fn)
+             (futur-deliver-failure
+              fut '(error "Daemon timed out waiting for socket")))
+            ((not (process-live-p process))
+             (funcall cleanup-fn)
+             (futur-deliver-failure
+              fut '(error "Daemon process exited before socket appeared")))
+            (t
+             (run-at-time 0.2 nil #'check)))))
+      (run-at-time 0 nil #'check))
+    fut))
 
 (defun ekg-agent-bench--start-emacs-async ()
   "Start a fresh Emacs subprocess for benchmarking (async).
@@ -638,10 +763,12 @@ nil if the expression evaluated to false."
 
 ;;; Task Runner
 
-(defun ekg-agent-bench--timeout-setup-form (timeout &optional status-gap-target)
-  "Return an elisp form string configuring timeouts.
+(defun ekg-agent-bench--timeout-setup-form (timeout &optional status-gap-target
+                                                      max-iterations)
+  "Return an elisp form string configuring timeouts and iteration limits.
 TIMEOUT is the benchmark timeout in seconds.  STATUS-GAP-TARGET,
-when non-nil, is the maximum acceptable visible status-update gap."
+when non-nil, is the maximum acceptable visible status-update gap.
+MAX-ITERATIONS, when a positive integer, caps LLM turns per session."
   (let* (;; The benchmark poller enforces the overall timeout.  Keep the
          ;; agent's wall-clock timer disabled here because wall-clock jumps in
          ;; daemonized test Emacs instances can stop runs prematurely.
@@ -663,21 +790,273 @@ when non-nil, is the maximum acceptable visible status-update gap."
                       (or (getenv "EKG_BENCH_MAX_TOKENS") "2048"))))
     (format "(progn
                (setq ekg-agent-timeout-seconds %d)
+               (setq ekg-agent-max-iterations %S)
                (setq llm-request-plz-timeout %d)
                (setq ekg-agent-llm-max-tokens %S)
                nil)"
             agent-timeout
+            (and (integerp max-iterations) (> max-iterations 0) max-iterations)
             request-timeout
             (and (> max-tokens 0) max-tokens))))
 
-(defun ekg-agent-bench--run-task (emacs-info group-setup task)
+(defun ekg-agent-bench--sanitize-filename (name)
+  "Return a filesystem-safe filename stem for benchmark task NAME."
+  (replace-regexp-in-string "[^[:alnum:]_.-]+" "-" (or name "unnamed")))
+
+(defun ekg-agent-bench--create-run-dir ()
+  "Create and return a timestamped benchmark run directory, or nil."
+  (when ekg-agent-bench-results-dir
+    (let* ((stamp (format-time-string "run-%Y%m%d-%H%M%S"))
+           (base (expand-file-name stamp ekg-agent-bench-results-dir))
+           (dir base)
+           (n 1))
+      (while (file-exists-p dir)
+        (setq dir (format "%s-%d" base n))
+        (cl-incf n))
+      (make-directory dir t)
+      dir)))
+
+(defun ekg-agent-bench--export-debug-expr (dest-file)
+  "Return an elisp form string exporting the agent log debug JSON to DEST-FILE."
+  (format
+   "(let ((buf (car (seq-filter
+                     (lambda (b) (string-match-p \"\\\\*ekg agent log:\" (buffer-name b)))
+                     (buffer-list)))))
+      (if (and buf (buffer-local-value 'ekg-agent--prompt buf))
+          (with-current-buffer buf
+            (ekg-agent-export-debug-json %S))
+        \"nil\"))"
+   dest-file))
+
+(defun ekg-agent-bench--read-debug-metrics (json-file)
+  "Read aggregate telemetry metrics from exported debug JSON-FILE.
+Return a plist of metrics, or nil if JSON-FILE is missing or unreadable."
+  (when (and json-file (file-exists-p json-file))
+    (condition-case nil
+        (let* ((json-object-type 'hash-table)
+               (json-array-type 'list)
+               (json-key-type 'string)
+               (data (json-read-file json-file))
+               (metrics (gethash "metrics" data)))
+          (when (hash-table-p metrics)
+            (list :input-tokens (gethash "total_input_tokens" metrics)
+                  :output-tokens (gethash "total_output_tokens" metrics)
+                  :turn-count (gethash "turn_count" metrics)
+                  :llm-latency (gethash "total_llm_latency_seconds" metrics)
+                  :peak-prompt-chars (gethash "peak_prompt_chars" metrics)
+                  :context-mutations (gethash "context_mutations" metrics)
+                  :tool-error-count (gethash "failed_tool_calls" metrics))))
+      (error nil))))
+
+(defun ekg-agent-bench--parse-ni-report (raw)
+  "Parse RAW emacsclient output from `ekg-agent-bench--ni-stop' into a plist."
+  (when (and (stringp raw)
+             (not (string-empty-p raw))
+             (not (equal raw "nil")))
+    (condition-case nil
+        (let ((val (read raw)))
+          (when (listp val) val))
+      (error nil))))
+
+(defun ekg-agent-bench--interference-issues (report)
+  "Return a list of non-interference issue strings from REPORT plist."
+  (when report
+    (let (issues
+          (pop-calls (plist-get report :pop-calls))
+          (read-calls (or (plist-get report :read-string-calls) 0))
+          (clobbered (plist-get report :clobbered-buffers))
+          (orphans (or (plist-get report :orphan-processes) 0))
+          (pending-q (or (plist-get report :pending-questions) 0))
+          (stall-ms (or (plist-get report :max-stall-ms) 0)))
+      (when pop-calls
+        (push (format "pop-to-buffer called (%d): %s"
+                      (length pop-calls)
+                      (string-join pop-calls ", "))
+              issues))
+      (when (> read-calls 0)
+        (push (format "read-string called %d time(s)" read-calls) issues))
+      (when clobbered
+        (push (format "clobbered user buffers: %s"
+                      (string-join clobbered ", "))
+              issues))
+      (when (> orphans 0)
+        (push (format "%d orphan tool process(es) left active" orphans) issues))
+      (when (> pending-q 0)
+        (push (format "%d pending question(s) left queued" pending-q) issues))
+      (when (and (numberp ekg-agent-bench-max-stall-ms)
+                 (> stall-ms ekg-agent-bench-max-stall-ms))
+        (push (format "main-thread stall %dms exceeded %dms"
+                      stall-ms ekg-agent-bench-max-stall-ms)
+              issues))
+      (nreverse issues))))
+
+(defun ekg-agent-bench--git-metadata ()
+  "Return plist with `:commit' and `:dirty' for the repository containing bench."
+  (let* ((default-directory
+          (or (file-name-directory
+               (or load-file-name (locate-library "ekg-agent-bench")))
+              default-directory))
+         (commit (condition-case nil
+                     (string-trim
+                      (with-output-to-string
+                        (call-process "git" nil standard-output nil
+                                      "rev-parse" "--short" "HEAD")))
+                   (error nil)))
+         (dirty (condition-case nil
+                    (not (string-empty-p
+                          (string-trim
+                           (with-output-to-string
+                             (call-process "git" nil standard-output nil
+                                           "status" "--porcelain")))))
+                  (error nil))))
+    (list :commit (and commit (not (string-empty-p commit)) commit)
+          :dirty (if dirty t :json-false))))
+
+(defun ekg-agent-bench--pass-json-val (val)
+  "Encode pass/fail/skip VAL for JSON output."
+  (cond
+   ((eq val 'skip) "skip")
+   (val t)
+   (t :json-false)))
+
+(defun ekg-agent-bench--summarize-subset (results)
+  "Return a JSON-serializable alist of aggregate metrics for RESULTS."
+  (let ((task-total 0) (task-pass 0)
+        (skill-total 0) (skill-pass 0)
+        (memory-total 0) (memory-pass 0)
+        (total-iters 0) (total-time 0.0)
+        (total-in 0) (total-out 0) (has-tokens nil)
+        (total-tool-errors 0) (total-ctx-mut 0)
+        (peak-prompt 0) (interference-tasks 0)
+        (max-stall 0))
+    (dolist (r results)
+      (let ((tp (ekg-agent-bench-result-task-passed r))
+            (sp (ekg-agent-bench-result-skill-passed r))
+            (mp (ekg-agent-bench-result-memory-passed r)))
+        (unless (eq tp 'skip) (cl-incf task-total) (when (eq tp t) (cl-incf task-pass)))
+        (unless (eq sp 'skip) (cl-incf skill-total) (when (eq sp t) (cl-incf skill-pass)))
+        (unless (eq mp 'skip) (cl-incf memory-total) (when (eq mp t) (cl-incf memory-pass))))
+      (cl-incf total-iters (or (ekg-agent-bench-result-iterations r) 0))
+      (setq total-time (+ total-time (or (ekg-agent-bench-result-wall-time r) 0.0)))
+      (when-let* ((it (ekg-agent-bench-result-input-tokens r)))
+        (setq has-tokens t)
+        (cl-incf total-in it))
+      (when-let* ((ot (ekg-agent-bench-result-output-tokens r)))
+        (setq has-tokens t)
+        (cl-incf total-out ot))
+      (cl-incf total-tool-errors (or (ekg-agent-bench-result-tool-error-count r) 0))
+      (cl-incf total-ctx-mut (or (ekg-agent-bench-result-context-mutations r) 0))
+      (when-let* ((pp (ekg-agent-bench-result-peak-prompt-chars r)))
+        (setq peak-prompt (max peak-prompt pp)))
+      (when (ekg-agent-bench-result-interference-issues r)
+        (cl-incf interference-tasks))
+      (when-let* ((ms (ekg-agent-bench-result-max-stall-ms r)))
+        (setq max-stall (max max-stall ms))))
+    (let ((n (length results)))
+      `(("count" . ,n)
+        ("task_pass" . ,task-pass)
+        ("task_total" . ,task-total)
+        ("skill_pass" . ,skill-pass)
+        ("skill_total" . ,skill-total)
+        ("memory_pass" . ,memory-pass)
+        ("memory_total" . ,memory-total)
+        ("avg_iterations" . ,(if (> n 0) (/ (float total-iters) n) 0.0))
+        ("total_wall_time" . ,total-time)
+        ("avg_wall_time" . ,(if (> n 0) (/ total-time n) 0.0))
+        ("total_input_tokens" . ,(if has-tokens total-in nil))
+        ("total_output_tokens" . ,(if has-tokens total-out nil))
+        ("total_tokens" . ,(if has-tokens (+ total-in total-out) nil))
+        ("total_tool_errors" . ,total-tool-errors)
+        ("total_context_mutations" . ,total-ctx-mut)
+        ("peak_prompt_chars" . ,peak-prompt)
+        ("interference_task_count" . ,interference-tasks)
+        ("max_stall_ms" . ,max-stall)))))
+
+(defun ekg-agent-bench--write-summary (run-dir results provider-desc &optional split-filter)
+  "Write summary.json for RESULTS into RUN-DIR and return its path."
+  (when (and run-dir (file-directory-p run-dir))
+    (let* ((summary-file (expand-file-name "summary.json" run-dir))
+           (git-meta (ekg-agent-bench--git-metadata))
+           (held-in (seq-filter
+                     (lambda (r) (eq (or (ekg-agent-bench-result-split r) 'held-in) 'held-in))
+                     results))
+           (held-out (seq-filter
+                      (lambda (r) (eq (ekg-agent-bench-result-split r) 'held-out))
+                      results))
+           (payload
+            `(("schema" . "ekg-agent-bench-summary")
+              ("schema_version" . 1)
+              ("generated_at" . ,(format-time-string "%FT%T%z"))
+              ("git_commit" . ,(plist-get git-meta :commit))
+              ("git_dirty" . ,(plist-get git-meta :dirty))
+              ("provider" . ,(ekg-agent-bench--redact-provider-desc provider-desc))
+              ("split_filter" . ,(if split-filter (symbol-name split-filter) "all"))
+              ("run_dir" . ,run-dir)
+              ("totals"
+               . (("overall" . ,(ekg-agent-bench--summarize-subset results))
+                  ("held_in" . ,(ekg-agent-bench--summarize-subset held-in))
+                  ("held_out" . ,(ekg-agent-bench--summarize-subset held-out))))
+              ("tasks"
+               . ,(vconcat
+                   (mapcar
+                    (lambda (r)
+                      `(("name" . ,(ekg-agent-bench-result-name r))
+                        ("split" . ,(symbol-name (or (ekg-agent-bench-result-split r) 'held-in)))
+                        ("status" . ,(if (ekg-agent-bench-result-status r)
+                                         (format "%s" (ekg-agent-bench-result-status r))
+                                       "unknown"))
+                        ("task_passed" . ,(ekg-agent-bench--pass-json-val
+                                           (ekg-agent-bench-result-task-passed r)))
+                        ("skill_passed" . ,(ekg-agent-bench--pass-json-val
+                                            (ekg-agent-bench-result-skill-passed r)))
+                        ("memory_passed" . ,(ekg-agent-bench--pass-json-val
+                                             (ekg-agent-bench-result-memory-passed r)))
+                        ("iterations" . ,(or (ekg-agent-bench-result-iterations r) 0))
+                        ("turn_count" . ,(ekg-agent-bench-result-turn-count r))
+                        ("wall_time" . ,(or (ekg-agent-bench-result-wall-time r) 0.0))
+                        ("llm_latency" . ,(ekg-agent-bench-result-llm-latency r))
+                        ("input_tokens" . ,(ekg-agent-bench-result-input-tokens r))
+                        ("output_tokens" . ,(ekg-agent-bench-result-output-tokens r))
+                        ("peak_prompt_chars" . ,(ekg-agent-bench-result-peak-prompt-chars r))
+                        ("context_mutations" . ,(ekg-agent-bench-result-context-mutations r))
+                        ("tool_error_count" . ,(ekg-agent-bench-result-tool-error-count r))
+                        ("max_stall_ms" . ,(ekg-agent-bench-result-max-stall-ms r))
+                        ("interference_issues"
+                         . ,(vconcat (or (ekg-agent-bench-result-interference-issues r) nil)))
+                        ("tools_used"
+                         . ,(vconcat (or (ekg-agent-bench-result-tools-used r) nil)))
+                        ("status_update_count"
+                         . ,(or (ekg-agent-bench-result-status-update-count r) 0))
+                        ("max_status_update_gap"
+                         . ,(ekg-agent-bench-result-max-status-update-gap r))
+                        ("debug_json"
+                         . ,(when-let* ((df (ekg-agent-bench-result-debug-json-file r)))
+                              (file-relative-name df run-dir)))
+                        ("error_message" . ,(ekg-agent-bench-result-error-message r))))
+                    results)))))
+           (coding-system-for-write 'utf-8-unix)
+           (json-encoding-pretty-print t))
+      (with-temp-file summary-file
+        (insert (json-encode payload))
+        (insert "\n"))
+      summary-file)))
+
+(defun ekg-agent-bench--run-task (emacs-info group-setup task &optional run-dir)
   "Run a single benchmark TASK in EMACS-INFO with GROUP-SETUP.
+When RUN-DIR is non-nil, export the session's debug JSON there.
 Returns an `ekg-agent-bench-result'."
   (let ((start-time (float-time))
         (timeout (or (ekg-agent-bench-task-timeout task)
                      ekg-agent-bench-default-timeout))
         (task-name (or (ekg-agent-bench-task-name task) "unnamed"))
-        status error-msg)
+        (debug-json-file
+         (when run-dir
+           (expand-file-name
+            (format "%s.json"
+                    (ekg-agent-bench--sanitize-filename
+                     (or (ekg-agent-bench-task-name task) "unnamed")))
+            run-dir)))
+        status error-msg ni-report)
     (message "bench: running %s..." task-name)
     ;; Run group setup.
     (when (and group-setup (not (string-empty-p group-setup)))
@@ -705,7 +1084,9 @@ Returns an `ekg-agent-bench-result'."
           (ekg-agent-bench--eval-in-emacs
            emacs-info
            (ekg-agent-bench--timeout-setup-form
-            timeout (ekg-agent-bench-task-max-status-update-gap task)))
+            timeout
+            (ekg-agent-bench-task-max-status-update-gap task)
+            (ekg-agent-bench-task-max-iterations task)))
         (error (setq error-msg (format "Timeout setup failed: %s"
                                        (error-message-string err))))))
     ;; Trigger the agent.  We schedule it via run-at-time so that
@@ -715,6 +1096,9 @@ Returns an `ekg-agent-bench-result'."
     ;; `condition-case' that stores any async error in a subprocess
     ;; global so we can retrieve it on timeout.
     (when (not error-msg)
+      (ignore-errors
+        (ekg-agent-bench--eval-in-emacs
+         emacs-info "(ekg-agent-bench--ni-start)"))
       (condition-case err
           (ekg-agent-bench--eval-in-emacs
            emacs-info
@@ -735,7 +1119,20 @@ Returns an `ekg-agent-bench-result'."
     ;; Poll for completion.
     (if error-msg
         (setq status 'error)
-      (setq status (ekg-agent-bench--poll-until-done emacs-info timeout)))
+      (setq status (ekg-agent-bench--poll-until-done emacs-info timeout))
+      (setq ni-report
+            (ekg-agent-bench--parse-ni-report
+             (ignore-errors
+               (ekg-agent-bench--eval-in-emacs
+                emacs-info "(ekg-agent-bench--ni-stop)"))))
+      (when debug-json-file
+        (unless (ignore-errors
+                  (let ((exported
+                         (ekg-agent-bench--eval-in-emacs
+                          emacs-info
+                          (ekg-agent-bench--export-debug-expr debug-json-file))))
+                    (and exported (not (equal exported "\"nil\"")))))
+          (setq debug-json-file nil))))
     ;; If the trigger's async lambda raised, surface it now.
     (unless (eq status 'error)
       (let ((async-err
@@ -761,6 +1158,11 @@ Returns an `ekg-agent-bench-result'."
     (let* ((wall-time (- (float-time) start-time))
            (metrics (unless (eq status 'error)
                       (ekg-agent-bench--extract-metrics emacs-info)))
+           (debug-metrics (ekg-agent-bench--read-debug-metrics debug-json-file))
+           (ni-issues (ekg-agent-bench--interference-issues ni-report))
+           (ni-passed (if (ekg-agent-bench-task-check-non-interference task)
+                          (null ni-issues)
+                        'skip))
            (task-check (unless (eq status 'error)
                          (condition-case err
                              (ekg-agent-bench--eval-verify
@@ -782,7 +1184,7 @@ Returns an `ekg-agent-bench-result'."
            (task-passed (if (eq status 'timeout)
                             nil
                           (ekg-agent-bench--combine-check-results
-                           task-check status-gap-passed)))
+                           task-check status-gap-passed ni-passed)))
            (skill-passed (unless (eq status 'error)
                            (condition-case err
                                (ekg-agent-bench--eval-verify
@@ -813,8 +1215,14 @@ Returns an `ekg-agent-bench-result'."
                (format "status update gap %.1fs exceeded target %.1fs"
                        (or (plist-get metrics :max-status-update-gap) 0.0)
                        status-gap-target))))
+      (when (and (ekg-agent-bench-task-check-non-interference task) ni-issues)
+        (setq error-msg
+              (ekg-agent-bench--append-error-message
+               error-msg
+               (format "non-interference: %s" (string-join ni-issues "; ")))))
       (make-ekg-agent-bench-result
        :name task-name
+       :split (or (ekg-agent-bench-task-split task) 'held-in)
        :task-passed task-passed
        :skill-passed skill-passed
        :memory-passed memory-passed
@@ -824,6 +1232,16 @@ Returns an `ekg-agent-bench-result'."
        :status-update-count (or (plist-get metrics :status-update-count) 0)
        :max-status-update-gap (plist-get metrics :max-status-update-gap)
        :status-update-gap-target status-gap-target
+       :input-tokens (plist-get debug-metrics :input-tokens)
+       :output-tokens (plist-get debug-metrics :output-tokens)
+       :turn-count (plist-get debug-metrics :turn-count)
+       :llm-latency (plist-get debug-metrics :llm-latency)
+       :peak-prompt-chars (plist-get debug-metrics :peak-prompt-chars)
+       :context-mutations (plist-get debug-metrics :context-mutations)
+       :tool-error-count (plist-get debug-metrics :tool-error-count)
+       :max-stall-ms (plist-get ni-report :max-stall-ms)
+       :interference-issues ni-issues
+       :debug-json-file debug-json-file
        :status status
        :error-message error-msg
        :agent-log (plist-get metrics :log)))))
@@ -853,8 +1271,8 @@ Returns an `ekg-agent-bench-result'."
              desc))
       desc)))
 
-(defun ekg-agent-bench--display-results (results provider-desc)
-  "Display benchmark RESULTS in a buffer with PROVIDER-DESC."
+(defun ekg-agent-bench--display-results (results provider-desc &optional run-dir)
+  "Display benchmark RESULTS in a buffer with PROVIDER-DESC and optional RUN-DIR."
   (let ((buf (get-buffer-create "*ekg-agent-bench*")))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
@@ -864,10 +1282,12 @@ Returns an `ekg-agent-bench-result'."
                         (or (ekg-agent-bench--redact-provider-desc
                              provider-desc)
                             "unknown")))
-        (insert (make-string 72 ?═) "\n")
-        (insert (format "%-30s %5s %5s %6s %5s %6s  %s\n"
-                        "Task" "Task" "Skill" "Memory" "Iters" "Time" "Status"))
-        (insert (make-string 72 ?─) "\n")
+        (when run-dir
+          (insert (format "Artifacts: %s\n" run-dir)))
+        (insert (make-string 84 ?═) "\n")
+        (insert (format "%-28s %5s %5s %6s %5s %6s %8s  %s\n"
+                        "Task" "Task" "Skill" "Memory" "Iters" "Time" "Tokens" "Status"))
+        (insert (make-string 84 ?─) "\n")
         (let ((task-total 0) (task-pass 0)
               (skill-total 0) (skill-pass 0)
               (memory-total 0) (memory-pass 0)
@@ -881,17 +1301,41 @@ Returns an `ekg-agent-bench-result'."
               (unless (eq mp 'skip) (cl-incf memory-total) (when (eq mp t) (cl-incf memory-pass))))
             (cl-incf total-iters (ekg-agent-bench-result-iterations r))
             (setq total-time (+ total-time (ekg-agent-bench-result-wall-time r)))
-            (insert (format "%-30s %5s %5s %6s %5d %5.0fs  %s\n"
-                            (ekg-agent-bench-result-name r)
-                            (ekg-agent-bench--format-pass
-                             (ekg-agent-bench-result-task-passed r))
-                            (ekg-agent-bench--format-pass
-                             (ekg-agent-bench-result-skill-passed r))
-                            (ekg-agent-bench--format-pass
-                             (ekg-agent-bench-result-memory-passed r))
-                            (ekg-agent-bench-result-iterations r)
-                            (ekg-agent-bench-result-wall-time r)
-                            (ekg-agent-bench-result-status r)))
+            (let* ((in-tok (ekg-agent-bench-result-input-tokens r))
+                   (out-tok (ekg-agent-bench-result-output-tokens r))
+                   (tok-str (if (or in-tok out-tok)
+                                (format "%d" (+ (or in-tok 0) (or out-tok 0)))
+                              "-")))
+              (insert (format "%-28s %5s %5s %6s %5d %5.0fs %8s  %s\n"
+                              (truncate-string-to-width
+                               (ekg-agent-bench-result-name r) 28)
+                              (ekg-agent-bench--format-pass
+                               (ekg-agent-bench-result-task-passed r))
+                              (ekg-agent-bench--format-pass
+                               (ekg-agent-bench-result-skill-passed r))
+                              (ekg-agent-bench--format-pass
+                               (ekg-agent-bench-result-memory-passed r))
+                              (ekg-agent-bench-result-iterations r)
+                              (ekg-agent-bench-result-wall-time r)
+                              tok-str
+                              (ekg-agent-bench-result-status r))))
+            (when (or (ekg-agent-bench-result-tool-error-count r)
+                      (ekg-agent-bench-result-peak-prompt-chars r)
+                      (ekg-agent-bench-result-max-stall-ms r))
+              (insert (format "  Split: %s  Tool errors: %d  Peak prompt: %s  Ctx mut: %d  Max stall: %sms\n"
+                              (or (ekg-agent-bench-result-split r) 'held-in)
+                              (or (ekg-agent-bench-result-tool-error-count r) 0)
+                              (if (ekg-agent-bench-result-peak-prompt-chars r)
+                                  (format "%d chars"
+                                          (ekg-agent-bench-result-peak-prompt-chars r))
+                                "-")
+                              (or (ekg-agent-bench-result-context-mutations r) 0)
+                              (or (ekg-agent-bench-result-max-stall-ms r) "-"))))
+            (when (ekg-agent-bench-result-interference-issues r)
+              (insert (format "  INTERFERENCE: %s\n"
+                              (string-join
+                               (ekg-agent-bench-result-interference-issues r)
+                               "; "))))
             (when (or (ekg-agent-bench-result-status-update-gap-target r)
                       (ekg-agent-bench-result-status-update-count r))
               (insert (format "  Status updates: %d"
@@ -914,17 +1358,29 @@ Returns an `ekg-agent-bench-result'."
                 (unless (string-empty-p line)
                   (insert (format "  | %s\n" line))))
               (insert "\n")))
-          (insert (make-string 72 ?─) "\n")
-          (insert (format "Task: %d/%d  Skill: %d/%d  Memory: %d/%d  Avg iters: %.1f  Avg time: %.1fs\n"
-                          task-pass task-total
-                          skill-pass skill-total
-                          memory-pass memory-total
-                          (if (> (length results) 0)
-                              (/ (float total-iters) (length results))
-                            0.0)
-                          (if (> (length results) 0)
-                              (/ total-time (length results))
-                            0.0)))
+          (insert (make-string 84 ?─) "\n")
+          (let ((total-tok
+                 (cl-loop for r in results
+                          when (or (ekg-agent-bench-result-input-tokens r)
+                                   (ekg-agent-bench-result-output-tokens r))
+                          sum (+ (or (ekg-agent-bench-result-input-tokens r) 0)
+                                 (or (ekg-agent-bench-result-output-tokens r) 0)))))
+            (insert (format "Task: %d/%d  Skill: %d/%d  Memory: %d/%d  Avg iters: %.1f  Avg time: %.1fs%s\n"
+                            task-pass task-total
+                            skill-pass skill-total
+                            memory-pass memory-total
+                            (if (> (length results) 0)
+                                (/ (float total-iters) (length results))
+                              0.0)
+                            (if (> (length results) 0)
+                                (/ total-time (length results))
+                              0.0)
+                            (if (> total-tok 0)
+                                (format "  Tokens: %d" total-tok)
+                              ""))))
+          (when run-dir
+            (insert (format "Analyze: python3 agent_tools/ekg-agent-debug-analyzer/scripts/analyze_debug_json.py %s\n"
+                            (shell-quote-argument run-dir))))
           ;; Tools summary.
           (insert "\nTools used across all tasks:\n")
           (let ((all-tools nil))
@@ -1067,51 +1523,59 @@ via `run-at-time'.  Use for callbacks that do UI work (e.g.
 Return a futur that resolves to the result string."
   (ekg-agent-bench--eval-in-emacs-async emacs-info expr))
 
-(defun ekg-agent-bench--poll-step-async (emacs-info remaining-polls log-buf)
-  "One async poll step in EMACS-INFO while REMAINING-POLLS is positive.
-LOG-BUF is the agent log buffer name, or nil before it appears.
-Return a futur resolving to `done' or `timeout'."
-  (if (<= remaining-polls 0)
-      (ekg-agent-bench--resolved 'timeout)
-    (if (not log-buf)
-        ;; Still waiting for log buffer to appear.
-        (futur-let*
-            ((_ <- (futur-timeout ekg-agent-bench-poll-interval))
-             (found <- (ekg-agent-bench--eval-async
-                        emacs-info
-                        "(let ((buf (car (seq-filter
-                                          (lambda (b) (string-match-p \"\\\\\\\\*ekg agent log:\" (buffer-name b)))
-                                          (buffer-list)))))
-                           (if buf (buffer-name buf) \"nil\"))")))
-          ;; found is e.g. "\"*ekg agent log: foo*\"" or "nil".
-          (let ((buf-name (when (and found
-                                     (not (equal found "nil"))
-                                     (> (length found) 2)
-                                     (eq (aref found 0) ?\"))
-                            (read found))))
-            (ekg-agent-bench--poll-step-async
-             emacs-info (1- remaining-polls) buf-name)))
-      ;; Log buffer exists, check if agent is still running.
-      (futur-let*
-          ((_ <- (futur-timeout ekg-agent-bench-poll-interval))
-           (result <- (ekg-agent-bench--eval-async
-                       emacs-info
-                       (format "(with-current-buffer %S
-                                  (if (and (boundp 'ekg-agent--running-p)
-                                           ekg-agent--running-p)
-                                      \"running\" \"stopped\"))"
-                               log-buf))))
-        (if (equal result "\"running\"")
-            (ekg-agent-bench--poll-step-async
-             emacs-info (1- remaining-polls) log-buf)
-          (ekg-agent-bench--resolved 'done))))))
-
 (defun ekg-agent-bench--poll-until-done-async (emacs-info timeout)
   "Poll EMACS-INFO asynchronously until the agent finishes or TIMEOUT is reached.
-Return a futur resolving to `done' or `timeout'."
-  (let ((remaining-polls
-         (ceiling (/ (float timeout) ekg-agent-bench-poll-interval))))
-    (ekg-agent-bench--poll-step-async emacs-info remaining-polls nil)))
+Return a futur resolving to `done' or `timeout'.
+Uses a flat timer loop with a single futur so long-running benchmarks
+never accumulate nested futur chains or overflow `max-lisp-eval-depth'."
+  (let ((fut (futur-new #'ignore))
+        (remaining (ceiling (/ (float timeout) ekg-agent-bench-poll-interval)))
+        (log-buf nil))
+    (cl-labels
+        ((schedule-next ()
+           (if (<= remaining 0)
+               (futur-deliver-value fut 'timeout)
+             (run-at-time ekg-agent-bench-poll-interval nil #'poll-once)))
+         (poll-once ()
+           (cl-decf remaining)
+           (if (not log-buf)
+               (futur-bind
+                (ekg-agent-bench--eval-async
+                 emacs-info
+                 "(let ((buf (car (seq-filter
+                                   (lambda (b) (string-match-p \"\\\\*ekg agent log:\" (buffer-name b)))
+                                   (buffer-list)))))
+                    (if buf (buffer-name buf) \"nil\"))")
+                (lambda (found)
+                  (let ((buf-name (when (and found
+                                             (not (equal found "nil"))
+                                             (> (length found) 2)
+                                             (eq (aref found 0) ?\"))
+                                    (read found))))
+                    (setq log-buf buf-name)
+                    (schedule-next))
+                  nil)
+                (lambda (err)
+                  (futur-deliver-failure fut err)
+                  nil))
+             (futur-bind
+              (ekg-agent-bench--eval-async
+               emacs-info
+               (format "(if (and (get-buffer %S)
+                                 (buffer-local-value 'ekg-agent--running-p
+                                                     (get-buffer %S)))
+                            \"running\" \"stopped\")"
+                       log-buf log-buf))
+              (lambda (result)
+                (if (equal result "\"running\"")
+                    (schedule-next)
+                  (futur-deliver-value fut 'done))
+                nil)
+              (lambda (err)
+                (futur-deliver-failure fut err)
+                nil)))))
+      (schedule-next))
+    fut))
 
 (defun ekg-agent-bench--extract-metrics-async (emacs-info)
   "Async version of `ekg-agent-bench--extract-metrics' for EMACS-INFO.
@@ -1158,13 +1622,21 @@ Return a futur resolving to t, nil, or `skip'."
                      (format "(if (progn %s) \"pass\" \"fail\")" verify-expr))))
       (ekg-agent-bench--resolved (equal result "\"pass\"")))))
 
-(defun ekg-agent-bench--run-task-async (emacs-info group-setup task)
+(defun ekg-agent-bench--run-task-async (emacs-info group-setup task &optional run-dir)
   "Run a single benchmark TASK asynchronously in EMACS-INFO with GROUP-SETUP.
+When RUN-DIR is non-nil, export the session's debug JSON there.
 Return a futur resolving to an `ekg-agent-bench-result'."
   (let ((start-time (float-time))
         (timeout (or (ekg-agent-bench-task-timeout task)
                      ekg-agent-bench-default-timeout))
-        (task-name (or (ekg-agent-bench-task-name task) "unnamed")))
+        (task-name (or (ekg-agent-bench-task-name task) "unnamed"))
+        (debug-json-file
+         (when run-dir
+           (expand-file-name
+            (format "%s.json"
+                    (ekg-agent-bench--sanitize-filename
+                     (or (ekg-agent-bench-task-name task) "unnamed")))
+            run-dir))))
     (ekg-agent-bench--safe-message "bench: running %s..." task-name)
     (futur-let*
         ;; Group setup.
@@ -1181,12 +1653,18 @@ Return a futur resolving to an `ekg-agent-bench-result'."
                   emacs-info
                   (format "(progn %s nil)" (ekg-agent-bench-task-setup task)))
                (ekg-agent-bench--resolved nil)))
-         ;; Timeout setup.
+         ;; Timeout & iteration limit setup.
          (_timeout-setup-result
           <- (ekg-agent-bench--eval-async
               emacs-info
               (ekg-agent-bench--timeout-setup-form
-               timeout (ekg-agent-bench-task-max-status-update-gap task))))
+               timeout
+               (ekg-agent-bench-task-max-status-update-gap task)
+               (ekg-agent-bench-task-max-iterations task))))
+         ;; Start non-interference monitor.
+         (_ni-start-result
+          <- (ekg-agent-bench--eval-async
+              emacs-info "(ekg-agent-bench--ni-start)"))
          ;; Trigger.
          (trigger-result
           <- (ekg-agent-bench--eval-async
@@ -1195,6 +1673,16 @@ Return a futur resolving to an `ekg-agent-bench-result'."
                       (ekg-agent-bench-task-trigger task))))
          ;; Poll for completion.
          (status <- (ekg-agent-bench--poll-until-done-async emacs-info timeout))
+         ;; Stop non-interference monitor.
+         (ni-raw <- (ekg-agent-bench--eval-async
+                     emacs-info "(ekg-agent-bench--ni-stop)"))
+         ;; Export debug JSON if run-dir was provided.
+         (export-raw
+          <- (if debug-json-file
+                 (ekg-agent-bench--eval-async
+                  emacs-info
+                  (ekg-agent-bench--export-debug-expr debug-json-file))
+               (ekg-agent-bench--resolved "\"nil\"")))
          ;; Collect metrics.
          (metrics <- (ekg-agent-bench--extract-metrics-async emacs-info))
          ;; Verify.
@@ -1210,6 +1698,19 @@ Return a futur resolving to an `ekg-agent-bench-result'."
       ;; Suppress byte-compiler warnings for unused variables.
       (ignore setup-result task-setup-result trigger-result)
       (let* ((wall-time (- (float-time) start-time))
+             (actual-debug-file
+              (and debug-json-file
+                   export-raw
+                   (not (equal export-raw "\"nil\""))
+                   (file-exists-p debug-json-file)
+                   debug-json-file))
+             (debug-metrics
+              (ekg-agent-bench--read-debug-metrics actual-debug-file))
+             (ni-report (ekg-agent-bench--parse-ni-report ni-raw))
+             (ni-issues (ekg-agent-bench--interference-issues ni-report))
+             (ni-passed (if (ekg-agent-bench-task-check-non-interference task)
+                            (null ni-issues)
+                          'skip))
              (status-gap-target
               (ekg-agent-bench-task-max-status-update-gap task))
              (status-gap-passed
@@ -1223,20 +1724,31 @@ Return a futur resolving to an `ekg-agent-bench-result'."
              (task-passed (if (eq status 'timeout)
                               nil
                             (ekg-agent-bench--combine-check-results
-                             task-check status-gap-passed)))
+                             task-check status-gap-passed ni-passed)))
              (error-message
-              (cond
-               ((eq status 'timeout)
-                "task timed out")
-               ((null status-gap-passed)
-                (format "status update gap %.1fs exceeded target %.1fs"
-                        (or (plist-get metrics :max-status-update-gap) 0.0)
-                        status-gap-target)))))
+              (let ((msg nil))
+                (when (eq status 'timeout)
+                  (setq msg (ekg-agent-bench--append-error-message
+                             msg "task timed out")))
+                (when (null status-gap-passed)
+                  (setq msg (ekg-agent-bench--append-error-message
+                             msg
+                             (format "status update gap %.1fs exceeded target %.1fs"
+                                     (or (plist-get metrics :max-status-update-gap) 0.0)
+                                     status-gap-target))))
+                (when (and (ekg-agent-bench-task-check-non-interference task)
+                           ni-issues)
+                  (setq msg (ekg-agent-bench--append-error-message
+                             msg
+                             (format "non-interference: %s"
+                                     (string-join ni-issues "; ")))))
+                msg)))
         (ekg-agent-bench--safe-message "bench: %s completed (%s, %.0fs)"
                                        task-name status wall-time)
         (ekg-agent-bench--resolved
          (make-ekg-agent-bench-result
           :name task-name
+          :split (or (ekg-agent-bench-task-split task) 'held-in)
           :task-passed task-passed
           :skill-passed skill-passed
           :memory-passed memory-passed
@@ -1246,89 +1758,137 @@ Return a futur resolving to an `ekg-agent-bench-result'."
           :status-update-count (or (plist-get metrics :status-update-count) 0)
           :max-status-update-gap (plist-get metrics :max-status-update-gap)
           :status-update-gap-target status-gap-target
+          :input-tokens (plist-get debug-metrics :input-tokens)
+          :output-tokens (plist-get debug-metrics :output-tokens)
+          :turn-count (plist-get debug-metrics :turn-count)
+          :llm-latency (plist-get debug-metrics :llm-latency)
+          :peak-prompt-chars (plist-get debug-metrics :peak-prompt-chars)
+          :context-mutations (plist-get debug-metrics :context-mutations)
+          :tool-error-count (plist-get debug-metrics :tool-error-count)
+          :max-stall-ms (plist-get ni-report :max-stall-ms)
+          :interference-issues ni-issues
+          :debug-json-file actual-debug-file
           :status status
           :error-message error-message
           :agent-log (plist-get metrics :log)))))))
 
-(defun ekg-agent-bench--make-error-result (task-name error-msg)
-  "Create an error result for TASK-NAME with ERROR-MSG."
+(defun ekg-agent-bench--make-error-result (task-name error-msg &optional split)
+  "Create an error result for TASK-NAME with ERROR-MSG and optional SPLIT."
   (make-ekg-agent-bench-result
-   :name task-name :status 'error :error-message error-msg
-   :wall-time 0 :iterations 0 :status-update-count 0))
+   :name task-name
+   :split (or split 'held-in)
+   :status 'error
+   :error-message error-msg
+   :wall-time 0
+   :iterations 0
+   :status-update-count 0))
 
-(defun ekg-agent-bench--run-tasks-sequentially (task-specs results-so-far callback)
-  "Run TASK-SPECS sequentially, each in a fresh subprocess.
-TASK-SPECS is a list of (group-setup . task) pairs.
-Accumulates results into RESULTS-SO-FAR (in reverse).
-Calls CALLBACK with the final list of results (in order).
+(defun ekg-agent-bench--run-tasks-pool (task-specs concurrency callback &optional run-dir)
+  "Run TASK-SPECS asynchronously with up to CONCURRENCY parallel daemons.
+TASK-SPECS is a list of (GROUP-SETUP . TASK) pairs.  Preserves input
+order and calls CALLBACK with the list of `ekg-agent-bench-result'
+structs.  When RUN-DIR is non-nil, export debug JSON per task there."
+  (let* ((total (length task-specs))
+         (max-workers (max 1 (or concurrency 1)))
+         (results (make-vector total nil))
+         (next-idx 0)
+         (completed 0)
+         (specs-vec (vconcat task-specs)))
+    (if (= total 0)
+        (ekg-agent-bench--safe-funcall callback nil)
+      (cl-labels
+          ((record-and-continue (idx res)
+             (aset results idx res)
+             (cl-incf completed)
+             (if (= completed total)
+                 (ekg-agent-bench--safe-funcall callback (append results nil))
+               (launch-next)))
+           (launch-next ()
+             (when (< next-idx total)
+               (let* ((idx next-idx)
+                      (spec (aref specs-vec idx))
+                      (group-setup (car spec))
+                      (task (cdr spec))
+                      (task-name (ekg-agent-bench-task-name task))
+                      (split (ekg-agent-bench-task-split task)))
+                 (cl-incf next-idx)
+                 (futur-bind
+                  (ekg-agent-bench--start-emacs-async)
+                  (lambda (emacs-info)
+                    (futur-bind
+                     (ekg-agent-bench--run-task-async
+                      emacs-info group-setup task run-dir)
+                     (lambda (val)
+                       (ekg-agent-bench--stop-emacs emacs-info)
+                       (record-and-continue idx val)
+                       nil)
+                     (lambda (err)
+                       (ekg-agent-bench--stop-emacs emacs-info)
+                       (ekg-agent-bench--safe-message
+                        "bench: error running %s: %S" task-name err)
+                       (record-and-continue
+                        idx
+                        (ekg-agent-bench--make-error-result
+                         task-name (format "%S" err) split))
+                       nil))
+                    nil)
+                  (lambda (start-err)
+                    (ekg-agent-bench--safe-message
+                     "bench: daemon start failed for %s: %S"
+                     task-name start-err)
+                    (record-and-continue
+                     idx
+                     (ekg-agent-bench--make-error-result
+                      task-name
+                      (format "Daemon start failed: %S" start-err)
+                      split))
+                    nil))))))
+        (dotimes (_ (min max-workers total))
+          (launch-next))))))
 
-Fully async: daemon start, setup, trigger, polling, and verification
-all use futur-based non-blocking IO."
-  (if (null task-specs)
-      (ekg-agent-bench--safe-funcall callback (nreverse results-so-far))
-    (let* ((spec (car task-specs))
-           (group-setup (car spec))
-           (task (cdr spec))
-           (task-name (ekg-agent-bench-task-name task))
-           (rest (cdr task-specs)))
-      (futur-bind
-       (ekg-agent-bench--start-emacs-async)
-       (lambda (emacs-info)
-         ;; Daemon running — run the task async.
-         (futur-bind
-          (ekg-agent-bench--run-task-async emacs-info group-setup task)
-          (lambda (val)
-            (ekg-agent-bench--stop-emacs emacs-info)
-            (push val results-so-far)
-            (ekg-agent-bench--run-tasks-sequentially
-             rest results-so-far callback))
-          (lambda (err)
-            (ekg-agent-bench--stop-emacs emacs-info)
-            (ekg-agent-bench--safe-message
-             "bench: error running %s: %S" task-name err)
-            (push (ekg-agent-bench--make-error-result
-                   task-name (format "%S" err))
-                  results-so-far)
-            (ekg-agent-bench--run-tasks-sequentially
-             rest results-so-far callback))))
-       (lambda (start-err)
-         ;; Daemon failed to start — record error and continue.
-         (ekg-agent-bench--safe-message
-          "bench: daemon start failed for %s: %S"
-          task-name start-err)
-         (push (ekg-agent-bench--make-error-result
-                task-name
-                (format "Daemon start failed: %S" start-err))
-               results-so-far)
-         (ekg-agent-bench--run-tasks-sequentially
-          rest results-so-far callback))))))
+(defun ekg-agent-bench--run-tasks-sequentially (task-specs results-so-far callback
+                                                           &optional run-dir)
+  "Run TASK-SPECS sequentially, prepending reversed RESULTS-SO-FAR.
+Calls CALLBACK with the complete list of results in order.
+When RUN-DIR is non-nil, export debug JSON per task there."
+  (let ((prefix (nreverse results-so-far)))
+    (ekg-agent-bench--run-tasks-pool
+     task-specs 1
+     (lambda (rest)
+       (funcall callback (append prefix rest)))
+     run-dir)))
 
 ;;; Entry Points (synchronous, for ERT and batch use)
 
+(defun ekg-agent-bench--default-benchmarks-dir ()
+  "Return the default benchmarks/ directory next to `ekg-agent-bench'."
+  (expand-file-name "benchmarks"
+                    (file-name-directory
+                     (or load-file-name
+                         (locate-library "ekg-agent-bench")))))
+
 ;;;###autoload
-(defun ekg-agent-bench-run (&optional directory)
-  "Run all benchmark tasks from DIRECTORY and display results.
-DIRECTORY defaults to the benchmarks/ subdirectory next to this file."
+(defun ekg-agent-bench-run (&optional directory split)
+  "Run benchmark tasks from DIRECTORY (optionally filtered by SPLIT).
+DIRECTORY defaults to the benchmarks/ subdirectory next to this file.
+SPLIT may be `held-in', `held-out', or nil/`all' for all tasks."
   (interactive)
-  (let* ((dir (or directory
-                  (expand-file-name "benchmarks"
-                                    (file-name-directory
-                                     (or load-file-name
-                                         (locate-library "ekg-agent-bench"))))))
+  (let* ((dir (or directory (ekg-agent-bench--default-benchmarks-dir)))
          (groups (ekg-agent-bench--load-directory dir))
+         (task-specs (ekg-agent-bench--filter-task-specs groups split))
+         (run-dir (ekg-agent-bench--create-run-dir))
+         (provider-desc (getenv "LLM_TEST_PROVIDER_ELISP"))
          (all-results nil))
-    (dolist (group groups)
-      (let ((group-setup (ekg-agent-bench-group-setup group)))
-        (dolist (task (ekg-agent-bench-group-tasks group))
-          (let ((emacs-info (ekg-agent-bench--start-emacs)))
-            (unwind-protect
-                (push (ekg-agent-bench--run-task emacs-info group-setup task)
-                      all-results)
-              (ekg-agent-bench--stop-emacs emacs-info))))))
+    (dolist (spec task-specs)
+      (let ((emacs-info (ekg-agent-bench--start-emacs)))
+        (unwind-protect
+            (push (ekg-agent-bench--run-task
+                   emacs-info (car spec) (cdr spec) run-dir)
+                  all-results)
+          (ekg-agent-bench--stop-emacs emacs-info))))
     (setq all-results (nreverse all-results))
-    (ekg-agent-bench--display-results
-     all-results
-     (getenv "LLM_TEST_PROVIDER_ELISP"))
+    (ekg-agent-bench--write-summary run-dir all-results provider-desc split)
+    (ekg-agent-bench--display-results all-results provider-desc run-dir)
     all-results))
 
 ;;;###autoload
@@ -1336,11 +1896,7 @@ DIRECTORY defaults to the benchmarks/ subdirectory next to this file."
   "Run a single benchmark task by TASK-NAME and display results.
 DIRECTORY defaults to the benchmarks/ subdirectory."
   (interactive "sTask name: ")
-  (let* ((dir (or directory
-                  (expand-file-name "benchmarks"
-                                    (file-name-directory
-                                     (or load-file-name
-                                         (locate-library "ekg-agent-bench"))))))
+  (let* ((dir (or directory (ekg-agent-bench--default-benchmarks-dir)))
          (groups (ekg-agent-bench--load-directory dir))
          (found nil))
     (catch 'found
@@ -1353,52 +1909,64 @@ DIRECTORY defaults to the benchmarks/ subdirectory."
       (user-error "Task %s not found" task-name))
     (let* ((group (car found))
            (task (cdr found))
+           (run-dir (ekg-agent-bench--create-run-dir))
+           (provider-desc (getenv "LLM_TEST_PROVIDER_ELISP"))
            (emacs-info (ekg-agent-bench--start-emacs)))
       (unwind-protect
           (let ((result (ekg-agent-bench--run-task
                          emacs-info
                          (ekg-agent-bench-group-setup group)
-                         task)))
+                         task
+                         run-dir)))
+            (ekg-agent-bench--write-summary
+             run-dir (list result) provider-desc)
             (ekg-agent-bench--display-results
-             (list result)
-             (getenv "LLM_TEST_PROVIDER_ELISP"))
+             (list result) provider-desc run-dir)
             result)
         (ekg-agent-bench--stop-emacs emacs-info)))))
 
 ;;; Entry Points (async, non-blocking)
 
 ;;;###autoload
-(defun ekg-agent-bench-run-async (&optional directory)
-  "Run all benchmarks asynchronously without blocking Emacs.
+(defun ekg-agent-bench-run-async (&optional directory split)
+  "Run benchmarks asynchronously without blocking Emacs.
 DIRECTORY defaults to the benchmarks/ subdirectory next to this file.
-Results are displayed in *ekg-agent-bench* when all tasks complete."
+SPLIT may be `held-in', `held-out', or nil/`all' for all tasks.
+Runs up to `ekg-agent-bench-concurrency' tasks in parallel and writes
+debug exports and summary.json to `ekg-agent-bench-results-dir'."
   (interactive)
   (ekg-agent-bench--ensure-no-background-thread)
-  (let* ((dir (or directory
-                  (expand-file-name "benchmarks"
-                                    (file-name-directory
-                                     (or load-file-name
-                                         (locate-library "ekg-agent-bench"))))))
+  (let* ((dir (or directory (ekg-agent-bench--default-benchmarks-dir)))
          (groups (ekg-agent-bench--load-directory dir))
-         (task-specs nil))
-    ;; Build a flat list of (group-setup . task) pairs.
-    (dolist (group groups)
-      (let ((group-setup (ekg-agent-bench-group-setup group)))
-        (dolist (task (ekg-agent-bench-group-tasks group))
-          (push (cons group-setup task) task-specs))))
-    (setq task-specs (nreverse task-specs))
-    (message "ekg-agent-bench: starting %d tasks asynchronously..."
-             (length task-specs))
+         (task-specs (ekg-agent-bench--filter-task-specs groups split))
+         (run-dir (ekg-agent-bench--create-run-dir))
+         (provider-desc (getenv "LLM_TEST_PROVIDER_ELISP")))
+    (message "ekg-agent-bench: starting %d tasks asynchronously (concurrency=%d)..."
+             (length task-specs) (max 1 ekg-agent-bench-concurrency))
     ;; Defer start so the calling command returns immediately.
     (run-at-time 0 nil
-                 #'ekg-agent-bench--run-tasks-sequentially
-                 task-specs nil
+                 #'ekg-agent-bench--run-tasks-pool
+                 task-specs ekg-agent-bench-concurrency
                  (lambda (results)
+                   (ekg-agent-bench--write-summary
+                    run-dir results provider-desc split)
                    (ekg-agent-bench--display-results
-                    results (getenv "LLM_TEST_PROVIDER_ELISP"))
+                    results provider-desc run-dir)
                    (ekg-agent-bench--safe-message
-                    "ekg-agent-bench: complete (%d tasks)"
-                    (length results))))))
+                    "ekg-agent-bench: complete (%d tasks)%s"
+                    (length results)
+                    (if run-dir (format " — saved to %s" run-dir) "")))
+                 run-dir)))
+
+;;;###autoload
+(defun ekg-agent-bench-run-split-async (split &optional directory)
+  "Run benchmarks for SPLIT (`held-in', `held-out', or `all') asynchronously.
+DIRECTORY defaults to the benchmarks/ subdirectory."
+  (interactive
+   (list (intern (completing-read "Benchmark split: "
+                                  '("held-in" "held-out" "all")
+                                  nil t nil nil "held-in"))))
+  (ekg-agent-bench-run-async directory (unless (eq split 'all) split)))
 
 ;;;###autoload
 (defun ekg-agent-bench-run-one-async (task-name &optional directory)
@@ -1407,11 +1975,7 @@ DIRECTORY defaults to the benchmarks/ subdirectory.
 Results are displayed in *ekg-agent-bench* when the task completes."
   (interactive "sTask name: ")
   (ekg-agent-bench--ensure-no-background-thread)
-  (let* ((dir (or directory
-                  (expand-file-name "benchmarks"
-                                    (file-name-directory
-                                     (or load-file-name
-                                         (locate-library "ekg-agent-bench"))))))
+  (let* ((dir (or directory (ekg-agent-bench--default-benchmarks-dir)))
          (groups (ekg-agent-bench--load-directory dir))
          (found nil))
     (catch 'found
@@ -1423,18 +1987,25 @@ Results are displayed in *ekg-agent-bench* when the task completes."
     (unless found
       (user-error "Task %s not found" task-name))
     (let* ((group (car found))
-           (task (cdr found)))
+           (task (cdr found))
+           (run-dir (ekg-agent-bench--create-run-dir))
+           (provider-desc (getenv "LLM_TEST_PROVIDER_ELISP")))
       (message "ekg-agent-bench: running %s asynchronously..." task-name)
       ;; Defer start so the calling command returns immediately.
       (run-at-time 0 nil
-                   #'ekg-agent-bench--run-tasks-sequentially
+                   #'ekg-agent-bench--run-tasks-pool
                    (list (cons (ekg-agent-bench-group-setup group) task))
-                   nil
+                   1
                    (lambda (results)
+                     (ekg-agent-bench--write-summary
+                      run-dir results provider-desc)
                      (ekg-agent-bench--display-results
-                      results (getenv "LLM_TEST_PROVIDER_ELISP"))
+                      results provider-desc run-dir)
                      (ekg-agent-bench--safe-message
-                      "ekg-agent-bench: %s complete" task-name))))))
+                      "ekg-agent-bench: %s complete%s"
+                      task-name
+                      (if run-dir (format " — saved to %s" run-dir) "")))
+                   run-dir))))
 
 (provide 'ekg-agent-bench)
 

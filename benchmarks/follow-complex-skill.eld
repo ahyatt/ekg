@@ -12,6 +12,8 @@
  (
   (
    :name "follow-checklist-skill"
+   :split held-out
+   :tags (skills elisp)
    :description "Ask the agent to make a code change. A skill note defines a multi-step checklist. Verify the agent followed the key steps.
 "
    :setup

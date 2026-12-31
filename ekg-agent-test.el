@@ -3438,5 +3438,124 @@ result when the agent finishes."
       (font-lock-ensure)
       (should (eq (get-text-property 3 'face) 'markdown-header-face-1)))))
 
+(ert-deftest ekg-agent-test-flight-recorder-failed-tool-and-duration ()
+  "Failed tool calls are recorded with :ok nil and duration without affecting ok-only checks."
+  (let ((buf (generate-new-buffer "*ekg-agent-test-fr-tools*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq ekg-agent--tool-call-history nil)
+          (ekg-agent--record-tool-completion buf "read_file" "file text" '("a.el") 0.15)
+          (ekg-agent--record-tool-completion buf "edit_file" "Error: bad range" '("a.el") 0.05)
+          (should (= (length ekg-agent--tool-call-history) 2))
+          ;; Most recent entry is the failed edit_file call.
+          (let ((failed (car ekg-agent--tool-call-history))
+                (ok (cadr ekg-agent--tool-call-history)))
+            (should (equal (plist-get failed :name) "edit_file"))
+            (should-not (plist-get failed :ok))
+            (should (= (plist-get failed :duration-seconds) 0.05))
+            (should (equal (plist-get ok :name) "read_file"))
+            (should (eq (plist-get ok :ok) t))
+            (should (= (plist-get ok :duration-seconds) 0.15)))
+          ;; Ok-only helpers skip failed calls.
+          (should (equal (ekg-agent--last-tool-name) "read_file"))
+          (should (ekg-agent--tool-called-p "read_file"))
+          (should-not (ekg-agent--tool-called-p "edit_file")))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(ert-deftest ekg-agent-test-flight-recorder-turn-metrics-and-export ()
+  "Flight Recorder captures per-turn tokens, latency, context mutations, and exports them."
+  (let ((buf (generate-new-buffer "*ekg-agent-test-fr-export*"))
+        (file (make-temp-file "ekg-agent-fr-" nil ".json"))
+        (turn-num 0))
+    (unwind-protect
+        (progn
+          (let ((prompt (llm-make-chat-prompt
+                         "Do work"
+                         :context "System context v1"
+                         :tools (list ekg-agent-tool-end))))
+            (with-current-buffer buf
+              (setq ekg-agent--running-p t
+                    ekg-agent--execution-start (- (float-time) 1.0)
+                    ekg-agent--prompt prompt
+                    ekg-agent--turn-metrics nil
+                    ekg-agent--tool-call-history nil)
+              (ekg-agent--record-tool-completion buf "read_file" "contents" '("x.el") 0.25)
+              (ekg-agent--record-tool-completion buf "write_file" "Error: denied" '("x.el") 0.10))
+            (let ((ekg-agent-max-iterations 2))
+              (cl-letf (((symbol-function 'llm-chat-async)
+                         (lambda (_provider p on-success _on-error &optional _multi)
+                           (cl-incf turn-num)
+                           (if (= turn-num 1)
+                               (progn
+                                 (setf (llm-chat-prompt-context p) "System context v2")
+                                 (funcall on-success
+                                          (list :input-tokens 120
+                                                :output-tokens 30
+                                                :tool-results '(("read_file" . "ok")))))
+                             (with-current-buffer buf
+                               (setq ekg-agent--running-p nil))
+                             (funcall on-success
+                                      (list :input-tokens 180
+                                            :output-tokens 45
+                                            :text "Plain assistant reply")))
+                           nil)))
+                (let ((ekg-agent--current-log-buffer buf)
+                      (ekg-agent--current-session-buffer buf))
+                  (ekg-agent--iterate prompt 1
+                                      :provider 'mock-provider))))
+              (with-current-buffer buf
+                (ekg-agent-export-debug-json file))
+              (let* ((json-object-type 'hash-table)
+                     (json-array-type 'list)
+                     (json-key-type 'string)
+                     (data (json-read-file file))
+                     (metrics (gethash "metrics" data))
+                     (turns (gethash "turns" data))
+                     (history (gethash "tool_call_history" data)))
+                (should (= (gethash "turn_count" metrics) 2))
+                (should (= (gethash "total_input_tokens" metrics) 300))
+                (should (= (gethash "total_output_tokens" metrics) 75))
+                (should (= (gethash "total_tokens" metrics) 375))
+                (should (= (gethash "context_mutations" metrics) 1))
+                (should (= (gethash "plain_text_turns" metrics) 1))
+                (should (= (gethash "total_tool_calls" metrics) 2))
+                (should (= (gethash "successful_tool_calls" metrics) 1))
+                (should (= (gethash "failed_tool_calls" metrics) 1))
+                (should (> (gethash "peak_prompt_chars" metrics) 0))
+                (should (= (length turns) 2))
+                (should (not (equal (gethash "context_hash" (nth 0 turns))
+                                    (gethash "context_hash" (nth 1 turns)))))
+                (should (= (length history) 2))
+                (should (eq (gethash "ok" (nth 0 history)) t))
+                (should (eq (gethash "ok" (nth 1 history)) :json-false))
+                (should (= (gethash "duration_seconds" (nth 0 history)) 0.25)))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (when (file-exists-p file) (delete-file file)))))
+
+(ert-deftest ekg-agent-test-max-iterations-stops-session ()
+  "Exceeding `ekg-agent-max-iterations' stops the loop before calling the LLM."
+  (let ((buf (generate-new-buffer "*ekg-agent-test-max-iter*"))
+        (llm-called nil)
+        (reported-status nil))
+    (unwind-protect
+        (let ((ekg-agent-max-iterations 2)
+              (prompt (llm-make-chat-prompt "Loop" :tools (list ekg-agent-tool-end))))
+          (with-current-buffer buf
+            (setq ekg-agent--running-p t))
+          (cl-letf (((symbol-function 'llm-chat-async)
+                     (lambda (&rest _args) (setq llm-called t) nil)))
+            (let ((ekg-agent--current-log-buffer buf)
+                  (ekg-agent--current-session-buffer buf))
+              (ekg-agent--iterate prompt 3
+                                  :provider 'mock-provider
+                                  :status-callback (lambda (s) (setq reported-status s)))))
+          (should-not llm-called)
+          (should (equal reported-status "stopped by max iterations"))
+          (with-current-buffer buf
+            (should-not ekg-agent--running-p)
+            (should (string-match-p "Max iterations (2) reached" (buffer-string)))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'ekg-agent-test)
 ;;; ekg-agent-test.el ends here

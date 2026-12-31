@@ -12,6 +12,7 @@
  (
   (
    :name "create-org-task-from-scratch"
+   :tags (org planning)
    :description "No org task exists. Give the agent a complex goal. It should create an org task for the high-level goal, break it into subtasks, execute them, and mark them done.
 "
    :setup
@@ -77,6 +78,8 @@
   )
   (
    :name "continue-existing-org-task"
+   :split held-out
+   :tags (org planning)
    :description "An org task already exists with a title but no subtasks. The agent should find it, add subtasks, execute, and mark done.
 "
    :setup

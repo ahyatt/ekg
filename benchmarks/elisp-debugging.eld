@@ -9,6 +9,8 @@
  (
   (
    :name "fix-elisp-bug"
+   :split held-out
+   :tags (elisp debugging)
    :description "Create a file with a buggy elisp function. Ask the agent to find and fix the bug. The bug is a wrong variable name in the body. This tests the agent's ability to understand elisp and use tools like run_elisp to verify the fix.
 "
    :setup
