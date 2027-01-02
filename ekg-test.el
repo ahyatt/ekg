@@ -845,6 +845,76 @@
                                note1-id))))))
       (kill-buffer buf))))
 
+(ekg-deftest-with-db ekg-test-notes-navigation-from-mid-note ()
+  "Navigating backward and forward works when point is inside a note body."
+  (mapc #'ekg-save-note
+        (list (ekg-note-create :text "first\nbody line"
+                               :mode 'text-mode :tags '("nav-mid"))
+              (ekg-note-create :text "second\nbody line"
+                               :mode 'text-mode :tags '("nav-mid"))
+              (ekg-note-create :text "third\nbody line"
+                               :mode 'text-mode :tags '("nav-mid"))))
+  (ekg-show-notes-with-tag "nav-mid")
+  (let ((buf (get-buffer "*ekg tag: nav-mid*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (let* ((ids (ekg-notes-visible-ids))
+                 (note1-id (nth 0 ids))
+                 (note2-id (nth 1 ids))
+                 (note3-id (nth 2 ids))
+                 (note1-start (text-property-any (point-min) (point-max)
+                                                 'ekg-note-id note1-id))
+                 (note2-start (text-property-any (point-min) (point-max)
+                                                 'ekg-note-id note2-id))
+                 (note3-start (text-property-any (point-min) (point-max)
+                                                 'ekg-note-id note3-id)))
+            (should (= (length ids) 3))
+            ;; From inside note 3, move backward to start of note 2.
+            (goto-char (+ note3-start 5))
+            (ekg-notes-previous)
+            (should (= (point) note2-start))
+            ;; From inside note 2, move backward to start of note 1.
+            (goto-char (+ note2-start 5))
+            (ekg-notes-previous)
+            (should (= (point) note1-start))
+            ;; From inside note 1, moving backward is a no-op.
+            (goto-char (+ note1-start 5))
+            (ekg-notes-previous)
+            (should (= (point) (+ note1-start 5)))
+            ;; From inside note 1, move forward to start of note 2.
+            (ekg-notes-next)
+            (should (= (point) note2-start))
+            ;; From inside note 2, move forward to start of note 3.
+            (goto-char (+ note2-start 5))
+            (ekg-notes-next)
+            (should (= (point) note3-start))
+            ;; From point-max, move backward to start of last note.
+            (goto-char (point-max))
+            (ekg-notes-previous)
+            (should (= (point) note3-start))))
+      (kill-buffer buf))))
+
+(ekg-deftest ekg-test-notes-find-note-start-gaps-and-string-ids ()
+  "Finding note starts skips property gaps and handles equal string IDs."
+  (with-temp-buffer
+    (insert (propertize "aaa" 'ekg-note-id (copy-sequence "id-1"))
+            (propertize "bbb" 'ekg-note-id (copy-sequence "id-1"))
+            "  "
+            (propertize "ccc" 'ekg-note-id (copy-sequence "id-2"))
+            "  ")
+    ;; From inside note 2, backward lands at the very start of note 1.
+    (should (= (ekg--notes-find-note-start 10 :backward) 1))
+    ;; From the gap after note 1, backward lands at the start of note 1.
+    (should (= (ekg--notes-find-note-start 8 :backward) 1))
+    ;; From trailing gap or point-max, backward lands at start of note 2.
+    (should (= (ekg--notes-find-note-start (point-max) :backward) 9))
+    ;; Forward from inside note 1 skips the non-eq equal run and the gap.
+    (should (= (ekg--notes-find-note-start 2 :forward) 9))
+    ;; Forward from the gap moves to note 2.
+    (should (= (ekg--notes-find-note-start 7 :forward) 9))
+    ;; Forward from note 2 returns nil.
+    (should-not (ekg--notes-find-note-start 9 :forward))))
+
 (ekg-deftest-with-db ekg-test-response-inherited-tags ()
   (let ((root (ekg-note-create
                :text "Root"
