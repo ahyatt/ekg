@@ -2928,45 +2928,36 @@ fetched results are shown."
 (defun ekg--notes-find-note-start (pos direction)
   "From POS, find the start of a note in DIRECTION (:forward or :backward).
 Returns the position of the start of the note, or nil."
-  (let ((search-fn (if (eq direction :forward)
-                       #'next-single-property-change
-                     #'previous-single-property-change))
-        (result nil))
-    (save-excursion
-      (goto-char pos)
-      (let ((current-id (get-text-property (point) 'ekg-note-id)))
-        ;; First, move past the current note (or gap).
-        ;; When going backward, previous-single-property-change can
-        ;; return nil if the preceding note extends to point-min (no
-        ;; further property change exists).  Fall back to point-min.
-        (when-let* ((boundary (or (funcall search-fn (point) 'ekg-note-id)
-                                  (and (eq direction :backward)
-                                       (> (point) (point-min))
-                                       (point-min)))))
-          (goto-char boundary)
-          ;; If we landed in a gap, move past it.
-          (unless (get-text-property (point) 'ekg-note-id)
-            (when-let* ((next (funcall search-fn (point) 'ekg-note-id)))
-              (goto-char next)))
-          ;; Now we should be on a different note.
-          (when (and (get-text-property (point) 'ekg-note-id)
-                     (not (equal (get-text-property (point) 'ekg-note-id)
-                                 current-id)))
-            (if (eq direction :backward)
-                ;; Find the start of this note.  If
-                ;; previous-single-property-change returns a gap
-                ;; position (happens when point is already at the first
-                ;; char), use point itself.
-                (let ((target-id (get-text-property (point) 'ekg-note-id))
-                      (start (previous-single-property-change
-                              (point) 'ekg-note-id)))
-                  (setq result
-                        (if (and start (equal (get-text-property start 'ekg-note-id)
-                                              target-id))
-                            start
-                          (point))))
-              (setq result (point)))))))
-    result))
+  (let ((current-id (get-text-property pos 'ekg-note-id))
+        (p pos))
+    (if (eq direction :forward)
+        (progn
+          (while (and p
+                      (let ((id (get-text-property p 'ekg-note-id)))
+                        (or (null id) (equal id current-id))))
+            (setq p (next-single-property-change p 'ekg-note-id)))
+          p)
+      ;; Step backward one property run at a time until we find a run
+      ;; belonging to a different note, then find where that note starts.
+      (let (result)
+        (while (and (not result) (> p (point-min)))
+          (let ((run-id (get-text-property (1- p) 'ekg-note-id))
+                (run-start (or (previous-single-property-change p 'ekg-note-id)
+                               (point-min))))
+            (if (and run-id (not (equal run-id current-id)))
+                (progn
+                  ;; Extend across adjacent runs with equal (non-eq) IDs.
+                  (while (and (> run-start (point-min))
+                              (equal (get-text-property (1- run-start)
+                                                        'ekg-note-id)
+                                     run-id))
+                    (setq run-start
+                          (or (previous-single-property-change
+                               run-start 'ekg-note-id)
+                              (point-min))))
+                  (setq result run-start))
+              (setq p run-start))))
+        result))))
 
 (defun ekg-notes-next ()
   "Move to the next note, if possible."
